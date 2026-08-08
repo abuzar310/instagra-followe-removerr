@@ -4,10 +4,9 @@
  * Instagram Smart Collect
  * =======================
  *
- * Collects YOUR followers by searching alphabetically in the followers dialog.
- * Instead of using Instagram's API (which rate-limits), this script types
- * each letter (a-z, 0-9) in the search box, scrolls the filtered results,
- * and collects all usernames. No API rate limits!
+ * Collects YOUR followers by searching alphabetically (a-z, 0-9, _).
+ * Uses Instagram's followers ?query= API with 2–3 letter prefix dig — no
+ * dialog scrolling. Falls back to typing in the search box if needed.
  *
  * If the UI approach fails, it falls back to Instagram's internal API (same
  * as the Quick Connect API mode) — so you always get your data.
@@ -144,6 +143,7 @@ async function main() {
   // ── Try Smart Collect (UI) first ──
   let followers = [];
   let usedMethod = "smart-collect";
+  let truncated = false;
 
   const myUsername = await getMyUsername(page);
   if (myUsername) {
@@ -170,22 +170,39 @@ async function main() {
 
       if (dialogVisible) {
         log("✅ Followers dialog opened! Starting smart collect...");
-        log("⏳ This may take 5-10 minutes for large follower lists...");
+        log("⏳ Searching a–z / 0–9 (no scroll) — may take several minutes...");
 
-        // Check if dialog has a search input
+        const cookies = await context.cookies();
+        const csrftoken = cookies.find((c) => c.name === "csrftoken")?.value || "";
+        const ds_user_id = cookies.find((c) => c.name === "ds_user_id")?.value || "";
+        let userId = ds_user_id;
+        if (!userId) {
+          try {
+            userId = await page.evaluate(async (appId) => {
+              const csrf = (document.cookie.match(/csrftoken=([^;]+)/) || [])[1] || "";
+              const r = await fetch("https://www.instagram.com/api/v1/users/web_profile_info/", {
+                headers: { "x-ig-app-id": appId, "x-csrftoken": csrf },
+              });
+              const d = await r.json();
+              return d.data?.user?.id || null;
+            }, APP_ID);
+          } catch {}
+        }
+
         const hasSearch = await page.evaluate(() => {
           const dialog = document.querySelector('div[role="dialog"]');
           if (!dialog) return false;
-          return dialog.querySelector('input') !== null;
+          return dialog.querySelector("input") !== null;
         });
 
-        if (hasSearch) {
-          followers = await smartCollect(page);
+        if (userId) {
+          followers = await smartCollect(page, userId, csrftoken, hasSearch);
           log(`✅ Smart Collect complete: ${followers.length} followers`);
+        } else if (hasSearch) {
+          followers = await smartCollectUi(page);
+          log(`✅ Smart Collect (UI) complete: ${followers.length} followers`);
         } else {
-          log("⚠️ No search input in dialog — scrolling full list instead...");
-          followers = await scrollFullList(page);
-          log(`✅ Scroll complete: ${followers.length} followers`);
+          log("⚠️ No user ID / search input — using API fallback...");
         }
       } else {
         log("⚠️ Followers dialog didn't appear after clicking — trying API fallback...");
@@ -237,7 +254,9 @@ async function main() {
     }
 
     log(`👤 User ID: ${userId}`);
-    followers = await apiFetchAll(page, userId, csrftoken);
+    const apiResult = await apiFetchAll(page, userId, csrftoken);
+    followers = apiResult.items;
+    if (apiResult.truncated) truncated = true;
   }
 
   // ── Save to file ──
@@ -262,7 +281,7 @@ async function main() {
     log(`⚠️ Note: Collected via API (may have rate limit gaps for large lists)`);
   }
   log(`✅ ${usedMethod}: Collected ${followers.length} followers!`);
-  send("done", { count: followers.length, file: ".smart-collect-output.json" });
+  send("done", { count: followers.length, file: ".smart-collect-output.json", truncated });
 
   // Keep browser open for 3 seconds so user can see completion
   await new Promise((r) => setTimeout(r, 3000));
@@ -270,26 +289,148 @@ async function main() {
   log("🔒 Browser closed. You can reopen it normally now.");
 }
 
-// ── Smart Collect: alphabet search + scroll in dialog ──
-async function smartCollect(page) {
-  const CHARS = "abcdefghijklmnopqrstuvwxyz0123456789";
-  const SEARCH_WAIT = 3000;
-  const MAX_SCROLLS = 45;
-  const SCROLL_WAIT = 1500;
+// ── Smart Collect: A–Z query search + prefix dig (no scroll) ──
+// Prefer Instagram's followers ?query= API (full match sets per prefix).
+// Fall back to typing in the dialog search box if query API fails.
+async function smartCollect(page, userId, csrftoken, hasSearch) {
+  log("🔎 Searching followers via query API (a–z / 0–9 / _) — no scroll...");
+  const viaApi = await searchCollectByQuery(page, userId, csrftoken);
+  if (viaApi.length > 0) {
+    log(`✅ Query search got ${viaApi.length} followers`);
+    return viaApi;
+  }
+
+  log("⚠️ Query API returned nothing — trying dialog search box...");
+  if (hasSearch) return smartCollectUi(page);
+  return [];
+}
+
+async function searchCollectByQuery(page, userId, csrftoken) {
+  const CHARS = "abcdefghijklmnopqrstuvwxyz0123456789_";
+  const SATURATE = 40; // dig when near a full query page
+  const MAX_DEPTH = 3;
+  const QUERY_WAIT = 900;
 
   const allItems = [];
   const seen = new Set();
+  let apiOk = false;
 
+  async function queryPrefix(prefix) {
+    try {
+      const result = await page.evaluate(
+        async ({ uid, q, csrf, appId }) => {
+          const url =
+            `https://i.instagram.com/api/v1/friendships/${uid}/followers/` +
+            `?count=50&query=${encodeURIComponent(q)}&search_surface=follow_list_page`;
+          const res = await fetch(url, {
+            headers: {
+              "x-ig-app-id": appId,
+              "x-csrftoken": csrf,
+              referer: "https://www.instagram.com/",
+            },
+          });
+          const text = await res.text();
+          if (text.trim().startsWith("<")) return { ok: false, users: [], html: true };
+          let d;
+          try { d = JSON.parse(text); } catch { return { ok: false, users: [] }; }
+          if (d.status === "fail" || d.message === "login_required") {
+            return { ok: false, users: [], message: d.message || "fail" };
+          }
+          return { ok: true, users: d.users || [] };
+        },
+        { uid: userId, q: prefix, csrf: csrftoken, appId: APP_ID },
+      );
+
+      if (!result.ok) {
+        if (result.message) log(`⚠️ Query '${prefix}' failed: ${result.message}`);
+        return -1;
+      }
+      apiOk = true;
+
+      let added = 0;
+      for (const u of result.users) {
+        const username = u.username;
+        if (!username || seen.has(username)) continue;
+        seen.add(username);
+        allItems.push({
+          username,
+          full_name: u.full_name || "",
+          profile_pic_url: u.profile_pic_url || "",
+          pk: String(u.pk ?? u.id ?? username),
+          source: "query-search",
+        });
+        added++;
+      }
+      return { added, hit: result.users.length };
+    } catch (e) {
+      log(`⚠️ Query error '${prefix}': ${e.message}`);
+      return -1;
+    }
+  }
+
+  async function dig(prefix) {
+    if (prefix.length >= MAX_DEPTH) return;
+    for (let i = 0; i < CHARS.length; i++) {
+      const next = prefix + CHARS[i];
+      const result = await queryPrefix(next);
+      if (result === -1) return;
+      await new Promise((r) => setTimeout(r, QUERY_WAIT + Math.random() * 400));
+
+      if (result.added > 0) {
+        send("progress", { letter: next, count: allItems.length, newInLetter: result.added });
+        log(`🔤 '${next}': +${result.added} new · ${allItems.length} total`);
+      }
+      if (result.hit >= SATURATE && next.length < MAX_DEPTH) {
+        await dig(next);
+      }
+    }
+  }
+
+  for (let c = 0; c < CHARS.length; c++) {
+    const char = CHARS[c];
+    const before = allItems.length;
+    const result = await queryPrefix(char);
+    if (result === -1) {
+      // First letter failed hard → abandon query path
+      if (!apiOk) return [];
+      continue;
+    }
+    await new Promise((r) => setTimeout(r, QUERY_WAIT + Math.random() * 400));
+
+    send("progress", { letter: char, count: allItems.length, newInLetter: result.added });
+    log(`🔤 '${char}': +${result.added} new · ${allItems.length} total`);
+
+    // Dig 2-letter when this letter matched anyone (avoids ~80 visible-only cap)
+    if (result.hit > 0) {
+      log(`🔎 Digging '${char}*' (2-letter prefixes)...`);
+      await dig(char);
+    }
+
+    const gained = allItems.length - before;
+    if (gained !== result.added) {
+      send("progress", { letter: char, count: allItems.length, newInLetter: gained });
+    }
+  }
+
+  return allItems;
+}
+
+// UI dialog typing fallback — always digs to 2 letters (no scroll)
+async function smartCollectUi(page) {
+  const CHARS = "abcdefghijklmnopqrstuvwxyz0123456789_";
+  const SEARCH_WAIT = 2200;
+  const SATURATE = 5;
+  const MAX_DEPTH = 3;
+
+  const allItems = [];
+  const seen = new Set();
   const dialog = page.locator('div[role="dialog"]');
-  
-  // Try multiple approaches to find the search input
+
   let searchInput;
   try {
     searchInput = dialog.locator('input:not([type="hidden"])').first();
-    // Verify it works
     await searchInput.isEnabled({ timeout: 2000 });
   } catch {
-    // Try other selectors
     try {
       searchInput = dialog.locator('[contenteditable="true"]').first();
     } catch {
@@ -297,67 +438,21 @@ async function smartCollect(page) {
     }
   }
 
-  for (let c = 0; c < CHARS.length; c++) {
-    const char = CHARS[c];
-
-    // Type the character
+  async function searchPrefix(prefix) {
     try {
+      await searchInput.click({ timeout: 2000 });
       await searchInput.fill("");
-      await new Promise((r) => setTimeout(r, 300));
-      await searchInput.fill(char);
+      await new Promise((r) => setTimeout(r, 150));
+      await searchInput.pressSequentially(prefix, { delay: 60 });
     } catch {
-      // If search input broke, collect whatever we have
-      break;
-    }
-
-    // Wait for Instagram to filter results
-    await new Promise((r) => setTimeout(r, SEARCH_WAIT));
-
-    // Scroll within this letter's results
-    let sameCount = 0;
-    let beforeCount = allItems.length;
-
-    for (let s = 0; s < MAX_SCROLLS; s++) {
-      const items = await extractVisibleUsers(page);
-      let added = 0;
-      for (const item of items) {
-        if (!seen.has(item.username)) {
-          seen.add(item.username);
-          allItems.push(item);
-          added++;
-        }
+      try {
+        await searchInput.fill(prefix);
+      } catch {
+        return -1;
       }
-
-      if (added === 0) {
-        sameCount++;
-        if (sameCount >= 4) break;
-      } else {
-        sameCount = 0;
-      }
-
-      // Scroll the dialog
-      await scrollDialog(page);
-      await new Promise((r) => setTimeout(r, SCROLL_WAIT + Math.random() * 500));
     }
+    await new Promise((r) => setTimeout(r, SEARCH_WAIT + Math.random() * 400));
 
-    const newInLetter = allItems.length - beforeCount;
-    send("progress", { letter: char, count: allItems.length, newInLetter });
-    log(`🔤 '${char.toUpperCase()}': +${newInLetter} new · ${allItems.length} total`);
-  }
-
-  return allItems;
-}
-
-// ── Scroll full list (fallback if no search input) ──
-async function scrollFullList(page) {
-  const allItems = [];
-  const seen = new Set();
-  const MAX_SCROLLS = 200;
-  const SCROLL_WAIT = 2000;
-
-  log("📜 Scrolling full followers list (this may take a while)...");
-
-  for (let s = 0; s < MAX_SCROLLS; s++) {
     const items = await extractVisibleUsers(page);
     let added = 0;
     for (const item of items) {
@@ -367,42 +462,47 @@ async function scrollFullList(page) {
         added++;
       }
     }
+    return { added, visible: items.length };
+  }
 
-    if (added === 0 && s > 5) {
-      log(`📜 Stopped scrolling — no new items for ${s + 1} rounds`);
-      break;
+  async function dig(prefix) {
+    if (prefix.length >= MAX_DEPTH) return;
+    for (let i = 0; i < CHARS.length; i++) {
+      const next = prefix + CHARS[i];
+      const result = await searchPrefix(next);
+      if (result === -1) return;
+
+      if (result.added > 0 || result.visible > 0) {
+        send("progress", { letter: next, count: allItems.length, newInLetter: result.added });
+        log(`🔤 '${next}': +${result.added} new · ${allItems.length} total`);
+      }
+      if (result.visible >= SATURATE && next.length < MAX_DEPTH) {
+        await dig(next);
+      }
+    }
+  }
+
+  for (let c = 0; c < CHARS.length; c++) {
+    const char = CHARS[c];
+    const before = allItems.length;
+    const result = await searchPrefix(char);
+    if (result === -1) break;
+
+    send("progress", { letter: char, count: allItems.length, newInLetter: result.added });
+    log(`🔤 '${char.toUpperCase()}': +${result.added} new · ${allItems.length} total`);
+
+    // Dig 2-letter whenever anything showed — single-letter visible-only capped ~80
+    if (result.visible > 0 || result.added > 0) {
+      await dig(char);
     }
 
-    await scrollDialog(page);
-    await new Promise((r) => setTimeout(r, SCROLL_WAIT + Math.random() * 1000));
-
-    if (s % 10 === 0 && s > 0) {
-      log(`📜 Scroll ${s}: ${allItems.length} total`);
+    const gained = allItems.length - before;
+    if (gained !== result.added) {
+      send("progress", { letter: char, count: allItems.length, newInLetter: gained });
     }
   }
 
   return allItems;
-}
-
-// ── Scroll the dialog ──
-async function scrollDialog(page) {
-  await page.evaluate(() => {
-    const dialog = document.querySelector('div[role="dialog"]');
-    if (!dialog) return;
-    const scrollables = dialog.querySelectorAll("div");
-    let best = null, bestH = 0;
-    for (const div of scrollables) {
-      const h = div.scrollHeight;
-      const style = window.getComputedStyle(div);
-      const maxH = parseInt(style.maxHeight) || 0;
-      const ov = style.overflowY + style.overflow;
-      if (h > bestH && (ov.includes("auto") || ov.includes("scroll") || maxH > 0)) {
-        bestH = h; best = div;
-      }
-    }
-    if (best) best.scrollTop = best.scrollHeight;
-    else dialog.scrollTop = dialog.scrollHeight;
-  });
 }
 
 // ── Extract visible users from the dialog ──
@@ -528,6 +628,7 @@ async function apiFetchAll(page, userId, csrftoken) {
   const items = [];
   let nextMaxId = null;
   const MAX_PAGES = 30;
+  let truncated = false;
 
   log(`📡 API: Fetching followers via Instagram API...`);
 
@@ -536,7 +637,8 @@ async function apiFetchAll(page, userId, csrftoken) {
     if (nextMaxId) url += `&max_id=${encodeURIComponent(nextMaxId)}`;
 
     try {
-      const result = await page.evaluate(async (u, csrf, appId) => {
+      // Playwright page.evaluate only accepts ONE argument — pack into an object
+      const result = await page.evaluate(async ({ u, csrf, appId }) => {
         const res = await fetch(u, {
           headers: {
             "x-ig-app-id": appId,
@@ -546,7 +648,7 @@ async function apiFetchAll(page, userId, csrftoken) {
         });
         const d = await res.json();
         return { ok: d.status !== "fail", data: d, status: res.status };
-      }, url, csrftoken, APP_ID);
+      }, { u: url, csrf: csrftoken, appId: APP_ID });
 
       if (!result.ok) {
         log(`⚠️ API error on page ${i + 1}: ${result.data?.message || "Unknown"}`);
@@ -572,6 +674,12 @@ async function apiFetchAll(page, userId, csrftoken) {
         break;
       }
 
+      if (i === MAX_PAGES - 1) {
+        truncated = true;
+        log(`⚠️ Hit ${MAX_PAGES}-page API cap at ${items.length} followers — list may be incomplete`);
+        break;
+      }
+
       // Rate limit safety delay
       const delay = 30000 + Math.random() * 10000;
       log(`⏳ Waiting ${Math.round(delay / 1000)}s before next page (rate limit safety)...`);
@@ -582,17 +690,20 @@ async function apiFetchAll(page, userId, csrftoken) {
     }
   }
 
-  return items;
+  return { items, truncated };
 }
 
 // ── Check logged in ──
 async function checkLoggedIn(page) {
   try {
+    // Require real session cookie — csrftoken alone is not logged-in
     const hasSession = await page.evaluate(() => document.cookie.includes("sessionid="));
     if (hasSession) return true;
     const url = page.url();
     if (url.includes("login")) return false;
-    return await page.$('input[name="username"]') === null;
+    const loginForm = await page.$('input[name="username"]');
+    if (loginForm) return false;
+    return false;
   } catch { return false; }
 }
 

@@ -63,9 +63,24 @@ function withTimeout(promise, ms, label = "operation") {
   ]);
 }
 
+/** True when spawned by the app (no TTY) or --non-interactive is set. */
+function isNonInteractive(args = process.argv.slice(2)) {
+  return args.includes("--non-interactive") || !process.stdin.isTTY;
+}
+
 function ask(query) {
+  if (isNonInteractive()) {
+    // Never hang Auto-Run / piped stdin on interactive prompts
+    log(`⏭ Non-interactive: skipping prompt "${query.trim()}"`);
+    return Promise.resolve("");
+  }
   const rl = createInterface({ input: process.stdin, output: process.stdout });
   return new Promise((resolve) => rl.question(query, (a) => { rl.close(); resolve(a); }));
+}
+
+/** Structured progress for the in-app SSE parser. */
+function emitProgress(payload) {
+  console.log(`PROGRESS ${JSON.stringify(payload)}`);
 }
 
 // ── Configuration ──
@@ -123,7 +138,8 @@ async function getOwnUsername(page) {
     if (username) return username;
   } catch {}
 
-  // Ask user
+  // Ask user (skipped in non-interactive — return null so caller fails clearly)
+  if (isNonInteractive()) return null;
   const answer = await ask("Enter your Instagram username (without @): ");
   return answer.replace(/^@/, "").trim();
 }
@@ -436,6 +452,9 @@ async function main() {
   // ── Skip accounts that already unfollowed (not in followers list) ──
   const skipNotFollowing = args.includes("--skip-not-following");
 
+  // ── Non-interactive (Auto-Run / piped) ──
+  const nonInteractive = isNonInteractive(args);
+
   if (!fileArg || args.includes("--help") || args.includes("-h")) {
     console.log(`
 Instagram Brave Remover
@@ -570,29 +589,40 @@ Pacing:
     if (prog && prog.completedIndex > 0) {
       startIndex = prog.completedIndex;
       session = prog.session || 1;
-      results = prog.results || { removed: 0, skipped: 0, errors: 0 };
+      results = prog.results || { removed: 0, skipped: 0, errors: 0, alreadyUnfollowed: 0 };
       log(`📋 Resuming from session #${session}, account ${startIndex + 1}/${profiles.length}`);
       console.log(`   Progress so far: ✓${results.removed} removed · ⏭${results.skipped} skipped · ✗${results.errors} errors`);
       console.log("");
     } else {
       log("📋 No saved progress found. Starting from the beginning.");
-      const answer = await ask("   Start fresh? (Y/n): ");
-      if (answer.toLowerCase() === "n") {
-        console.log("   ❌ Cancelled.");
-        process.exit(0);
+      if (!nonInteractive) {
+        const answer = await ask("   Start fresh? (Y/n): ");
+        if (answer.toLowerCase() === "n") {
+          console.log("   ❌ Cancelled.");
+          process.exit(0);
+        }
       }
     }
   } else if (existsSync(PROGRESS_FILE)) {
     const prog = loadProgress();
     if (prog && prog.completedIndex > 0 && prog.completedIndex < profiles.length) {
-      console.log("   📋 Previous session detected. You can resume with:");
-      console.log(`   node scripts/unfollow-brave.mjs ${fileArg} --resume`);
-      console.log(`   node scripts/unfollow-brave.mjs ${fileArg} -u <last-username>`);
-      console.log("");
-      const answer = await ask("   Start a fresh session instead? (Y/n): ");
-      if (answer.toLowerCase() === "n") {
-        console.log("   ❌ Cancelled. Use --resume to pick up where you left off.");
-        process.exit(0);
+      if (nonInteractive) {
+        // Auto-Run: resume existing progress instead of hanging on a prompt
+        startIndex = prog.completedIndex;
+        session = prog.session || 1;
+        results = prog.results || { removed: 0, skipped: 0, errors: 0, alreadyUnfollowed: 0 };
+        log(`📋 Non-interactive: auto-resuming from account ${startIndex + 1}/${profiles.length}`);
+        console.log("");
+      } else {
+        console.log("   📋 Previous session detected. You can resume with:");
+        console.log(`   node scripts/unfollow-brave.mjs ${fileArg} --resume`);
+        console.log(`   node scripts/unfollow-brave.mjs ${fileArg} -u <last-username>`);
+        console.log("");
+        const answer = await ask("   Start a fresh session instead? (Y/n): ");
+        if (answer.toLowerCase() === "n") {
+          console.log("   ❌ Cancelled. Use --resume to pick up where you left off.");
+          process.exit(0);
+        }
       }
     }
   }
@@ -635,6 +665,11 @@ Pacing:
   // Check if logged in
   if (page.url().includes("login") || page.url().includes("accounts/login")) {
     log("🔑 Not logged in! Please log in in the browser window.");
+    if (nonInteractive) {
+      console.log("❌ Not logged in — cannot wait for interactive login in Auto-Run mode.");
+      await context.close();
+      process.exit(1);
+    }
     console.log("   (If the login page is stuck, try refreshing manually)");
     await ask("   Press Enter after logging in... ");
     await page.goto("https://www.instagram.com/", {
@@ -648,6 +683,9 @@ Pacing:
   const myUsername = await getOwnUsername(page);
   if (!myUsername) {
     console.log("❌ Could not determine your Instagram username.");
+    if (nonInteractive) {
+      console.log("   Non-interactive mode cannot ask for username.");
+    }
     await context.close();
     process.exit(1);
   }
@@ -713,12 +751,12 @@ Pacing:
           if (skipNotFollowing && (msg.includes("not found") || msg.includes("already removed") || msg.includes("not following"))) {
             log(`${label} ↪️ @${username} — already unfollowed you, skipping`);
             results.alreadyUnfollowed++;
+            // Expected skips must NOT count toward rate-limit / block detection
           } else {
             log(`${label} ⏭ @${username} — ${msg}`);
             results.skipped++;
+            consecutiveNotFound++;
           }
-          // This is a "not found" scenario — count it towards block detection
-          consecutiveNotFound++;
         } else {
           log(`${label} ❌ @${username} — ${msg}`);
           results.errors++;
@@ -726,6 +764,16 @@ Pacing:
           consecutiveNotFound = 0;
         }
       }
+
+      emitProgress({
+        current: i + 1,
+        total: profiles.length,
+        removed: results.removed,
+        skipped: results.skipped,
+        errors: results.errors,
+        alreadyUnfollowed: results.alreadyUnfollowed || 0,
+        session,
+      });
 
       // ── Block check ──
       if (consecutiveNotFound >= BLOCK_THRESHOLD) {
@@ -823,6 +871,10 @@ Pacing:
       await sleep(2000);
     } catch (err) {
       log(`⚠️  Navigation issue: ${err.message}`);
+      if (nonInteractive) {
+        log("❌ Non-interactive: cannot wait for manual page recovery.");
+        break mainLoop;
+      }
       log("🔑 If Instagram asks you to log in, do so in the browser.");
       await ask("   Press Enter after the page loads... ");
     }

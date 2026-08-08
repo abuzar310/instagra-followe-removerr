@@ -1,18 +1,19 @@
-"use client";
+﻿"use client";
 
 import { useState, useMemo, useRef, useEffect, useCallback } from "react";
+import { useRouter } from "next/navigation";
 import { useData } from "@/hooks/useData";
 import {
   applyFilters, getDefaultFilters, exportCSV, exportJSON, addToWhitelist, removeFromWhitelist,
+  approveAboveScore, countAboveScore,
 } from "@/lib/store";
 import type { ReviewFilters, Follower, AiAnalysis } from "@/lib/types";
 import Avatar from "@/components/Avatar";
 import {
   Users, Search, ArrowUpDown, CheckCircle, XCircle, ChevronLeft, ChevronRight,
-  Download, MoreHorizontal, AlertTriangle, Eye, X, Rocket, Copy, Terminal, Sparkles,
+  Download, MoreHorizontal, AlertTriangle, Eye, X, Rocket, Sparkles, Eraser,
 } from "lucide-react";
 import { downloadFile } from "@/lib/utils";
-import { useUnfollowStream } from "@/hooks/useUnfollowStream";
 
 const PER_PAGE = 50;
 
@@ -30,26 +31,17 @@ const SORT_OPTIONS: { value: ReviewFilters["sortField"]; label: string }[] = [
 ];
 
 export default function ReviewPage() {
-  const { followers, updateFollower, deleteFollowers } = useData();
+  const router = useRouter();
+  const { followers, updateFollower, deleteFollowers, refresh } = useData();
   const [filters, setFilters] = useState<ReviewFilters>(getDefaultFilters());
   const [page, setPage] = useState(0);
   const [preview, setPreview] = useState<Follower | null>(null);
   const [notesDraft, setNotesDraft] = useState("");
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [showExport, setShowExport] = useState(false);
-  const [showUnfollowDialog, setShowUnfollowDialog] = useState(false);
-  const [unfollowCount, setUnfollowCount] = useState(0);
-  const [unfollowTab, setUnfollowTab] = useState<"manual" | "auto">("manual");
-  const [copied, setCopied] = useState(false);
-  const [unfollowAccounts, setUnfollowAccounts] = useState<{ username: string; full_name?: string; profile_pic_url?: string }[]>([]);
-  const [furiousMode, setFuriousMode] = useState(false);
-  const [skipAlreadyUnfollowed, setSkipAlreadyUnfollowed] = useState(true);
-  const [startFrom, setStartFrom] = useState<"first" | { type: "username"; value: string } | { type: "number"; value: number }>("first");
-  const [startFromUsername, setStartFromUsername] = useState("");
-  const [startFromNumber, setStartFromNumber] = useState("");
   const [aiAnalyzing, setAiAnalyzing] = useState(false);
   const [aiResult, setAiResult] = useState<AiAnalysis | null>(null);
-  const { state: unfollowState, start: startUnfollow, stop: stopUnfollow, reset: resetUnfollow } = useUnfollowStream();
+  const [thresholdApprove, setThresholdApprove] = useState(40);
   const searchRef = useRef<HTMLInputElement>(null);
 
   const filtered = useMemo(() => applyFilters(followers, filters), [followers, filters]);
@@ -87,7 +79,7 @@ export default function ReviewPage() {
   };
 
   const handleReject = (id: string) => {
-    // "Keep this account" — whitelist it so future fetches skip it entirely
+    // "Keep this account" â€” whitelist it so future fetches skip it entirely
     const f = followers.find((x) => x.id === id);
     if (f) addToWhitelist([{ id: f.id, username: f.username, full_name: f.full_name, profile_pic_url: f.profile_pic_url }]);
     updateFollower(id, { reviewed: true, approved: false });
@@ -187,23 +179,18 @@ export default function ReviewPage() {
   const handleStartUnfollow = () => {
     const approved = followers.filter((f) => f.approved === true);
     if (approved.length === 0) return;
+    router.push("/unfollow");
+  };
 
-    // Create JSON in the format expected by unfollow-brave.mjs
-    const data = approved.map((f) => ({
-      username: f.username,
-      full_name: f.full_name,
-      profile_pic_url: f.profile_pic_url,
-    }));
-
-    // Download the file using the existing helper
-    downloadFile(JSON.stringify(data, null, 2), "to-unfollow.json", "application/json");
-
-    setUnfollowAccounts(data);
-    setUnfollowCount(approved.length);
-    setCopied(false);
-    setUnfollowTab("manual");
-    resetUnfollow();
-    setShowUnfollowDialog(true);
+  const handleApproveAboveThreshold = () => {
+    const n = countAboveScore(thresholdApprove);
+    if (n === 0) {
+      alert(`No accounts at or above score ${thresholdApprove}.`);
+      return;
+    }
+    if (!confirm(`Approve ${n.toLocaleString()} accounts with score ≥ ${thresholdApprove} for removal?`)) return;
+    approveAboveScore(thresholdApprove);
+    refresh();
   };
 
   // Keyboard shortcuts
@@ -256,10 +243,10 @@ export default function ReviewPage() {
           <h1 className="text-xl font-semibold text-white">Review Queue</h1>
           <p className="text-sm text-[#a1a1aa] mt-0.5">
             <span className="font-medium text-white">{followers.length.toLocaleString()}</span> profiles
-            · <span className="text-[#a1a1aa]">{reviewedCount.toLocaleString()}</span> reviewed
-            · <span className="text-[#22c55e]">✓ {approvedCount.toLocaleString()}</span>
-            · <span className="text-[#ef4444]">✗ {rejectedCount.toLocaleString()}</span>
-            · <span className="text-[#52525b]">{pendingCount.toLocaleString()}</span> pending
+            Â· <span className="text-[#a1a1aa]">{reviewedCount.toLocaleString()}</span> reviewed
+            Â· <span className="text-[#22c55e]">âœ“ {approvedCount.toLocaleString()}</span>
+            Â· <span className="text-[#ef4444]">âœ— {rejectedCount.toLocaleString()}</span>
+            Â· <span className="text-[#52525b]">{pendingCount.toLocaleString()}</span> pending
           </p>
         </div>
         <div className="flex gap-2">
@@ -270,34 +257,53 @@ export default function ReviewPage() {
             {showExport && (
               <div className="absolute right-0 top-full mt-1.5 z-20 card p-1.5 min-w-[160px] shadow-xl">
                 <button className="btn btn-ghost text-sm w-full justify-start" onClick={() => { downloadFile(exportCSV(filtered), "follower-review.csv", "text/csv"); setShowExport(false); }}>
-                  📄 CSV — All
+                  ðŸ“„ CSV â€” All
                 </button>
                 <button className="btn btn-ghost text-sm w-full justify-start" onClick={() => { downloadFile(exportJSON(filtered), "follower-review.json", "application/json"); setShowExport(false); }}>
-                  📋 JSON — All
+                  ðŸ“‹ JSON â€” All
                 </button>
                 <div className="border-t border-[#27272a] my-1" />
                 <button className="btn btn-ghost text-sm w-full justify-start" onClick={() => { const approved = filtered.filter((f) => f.approved === true); downloadFile(exportCSV(approved), "follower-review-approved.csv", "text/csv"); setShowExport(false); }}>
-                  📄 CSV — Approved only
+                  ðŸ“„ CSV â€” Approved only
                 </button>
                 <button className="btn btn-ghost text-sm w-full justify-start" onClick={() => { const approved = filtered.filter((f) => f.approved === true); downloadFile(exportJSON(approved), "follower-review-approved.json", "application/json"); setShowExport(false); }}>
-                  📋 JSON — Approved only
+                  ðŸ“‹ JSON â€” Approved only
                 </button>
               </div>
             )}
           </div>
           {selectedIds.size > 0 && (
             <>
-              <button className="btn text-sm bg-[#22c55e] text-white hover:bg-[#16a34a]" onClick={handleBulkApprove} title="Approve unfollow for selected — they will be unfollowed">
+              <button className="btn text-sm bg-[#22c55e] text-white hover:bg-[#16a34a]" onClick={handleBulkApprove} title="Approve unfollow for selected â€” they will be unfollowed">
                 <CheckCircle size={14} /> Approve {selectedIds.size}
               </button>
-              <button className="btn text-sm bg-[#ef4444] text-white hover:bg-[#dc2626]" onClick={handleBulkReject} title="Keep selected — whitelisted, never shown again">
+              <button className="btn text-sm bg-[#ef4444] text-white hover:bg-[#dc2626]" onClick={handleBulkReject} title="Keep selected â€” whitelisted, never shown again">
                 <XCircle size={14} /> Keep {selectedIds.size}
               </button>
-              <button className="btn btn-ghost text-sm" onClick={handleBulkDelete} title="Remove rows from list only — will reappear on next fetch">
+              <button className="btn btn-ghost text-sm" onClick={handleBulkDelete} title="Remove rows from list only â€” will reappear on next fetch">
                 Delete {selectedIds.size}
               </button>
             </>
           )}
+
+          <div className="flex items-center gap-1.5">
+            <input
+              type="number"
+              min={0}
+              max={100}
+              value={thresholdApprove}
+              onChange={(e) => setThresholdApprove(parseInt(e.target.value, 10) || 0)}
+              className="input text-xs py-1 px-2 w-14"
+              title="Score threshold"
+            />
+            <button
+              className="btn btn-ghost text-sm"
+              onClick={handleApproveAboveThreshold}
+              title="Bulk-approve everyone at or above this score"
+            >
+              <Eraser size={14} /> Approve ≥{thresholdApprove}
+            </button>
+          </div>
 
           {/* Start Unfollow button */}
           {followers.filter((f) => f.approved === true).length > 0 && (
@@ -319,7 +325,7 @@ export default function ReviewPage() {
             </span>
             <span className="text-xs font-mono text-[#52525b]">
               {reviewedCount.toLocaleString()} / {followers.length.toLocaleString()}
-              <span className="text-[#a1a1aa]"> · {followers.length > 0 ? Math.round((reviewedCount / followers.length) * 100) : 0}%</span>
+              <span className="text-[#a1a1aa]"> Â· {followers.length > 0 ? Math.round((reviewedCount / followers.length) * 100) : 0}%</span>
             </span>
           </div>
           <div className="w-full h-2 rounded-full bg-[#27272a] overflow-hidden">
@@ -333,9 +339,9 @@ export default function ReviewPage() {
           </div>
           <div className="flex justify-between mt-1.5">
             <span className="text-[10px] text-[#52525b]">
-              <span className="text-[#22c55e]">✓ {approvedCount.toLocaleString()}</span>
-              <span className="mx-1">·</span>
-              <span className="text-[#ef4444]">✗ {rejectedCount.toLocaleString()}</span>
+              <span className="text-[#22c55e]">âœ“ {approvedCount.toLocaleString()}</span>
+              <span className="mx-1">Â·</span>
+              <span className="text-[#ef4444]">âœ— {rejectedCount.toLocaleString()}</span>
             </span>
             <span className="text-[10px] text-[#52525b]">{pendingCount.toLocaleString()} pending</span>
           </div>
@@ -350,7 +356,7 @@ export default function ReviewPage() {
             </span>
             <span className="text-xs font-mono text-[#52525b]">
               {approvedCount.toLocaleString()} / {followers.length.toLocaleString()}
-              <span className="text-[#a1a1aa]"> · {followers.length > 0 ? Math.round((approvedCount / followers.length) * 100) : 0}%</span>
+              <span className="text-[#a1a1aa]"> Â· {followers.length > 0 ? Math.round((approvedCount / followers.length) * 100) : 0}%</span>
             </span>
           </div>
           <div className="w-full h-2 rounded-full bg-[#27272a] overflow-hidden">
@@ -540,10 +546,10 @@ export default function ReviewPage() {
       )}
 
       <div className="text-center text-xs text-[#52525b]">
-        Showing {safePage * PER_PAGE + 1}–{Math.min((safePage + 1) * PER_PAGE, filtered.length)} of {filtered.length}
+        Showing {safePage * PER_PAGE + 1}â€“{Math.min((safePage + 1) * PER_PAGE, filtered.length)} of {filtered.length}
       </div>
 
-      {/* Preview Modal — Instagram-style profile card */}
+      {/* Preview Modal â€” Instagram-style profile card */}
       {preview && (
         <div
           className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4"
@@ -563,7 +569,7 @@ export default function ReviewPage() {
                   {/* Profile pic status badge */}
                   {!preview.has_profile_pic && preview.profile_pic_url && (
                     <div className="absolute -bottom-1 -right-1 w-5 h-5 bg-[#eab308] rounded-full flex items-center justify-center border-2 border-[#1a1a2e]" title="Default Instagram avatar">
-                      <span className="text-[9px]">⬜</span>
+                      <span className="text-[9px]">â¬œ</span>
                     </div>
                   )}
                   {preview.is_verified && (
@@ -581,16 +587,16 @@ export default function ReviewPage() {
                 {/* Badges row */}
                 <div className="flex items-center gap-1.5 mt-2 flex-wrap justify-center">
                   {preview.is_private && (
-                    <span className="text-[10px] font-medium bg-[rgba(239,68,68,0.15)] text-[#ef4444] px-2 py-0.5 rounded-full border border-[rgba(239,68,68,0.2)]">🔒 Private</span>
+                    <span className="text-[10px] font-medium bg-[rgba(239,68,68,0.15)] text-[#ef4444] px-2 py-0.5 rounded-full border border-[rgba(239,68,68,0.2)]">ðŸ”’ Private</span>
                   )}
                   {preview.is_verified && (
-                    <span className="text-[10px] font-medium bg-[rgba(0,149,246,0.15)] text-[#0095f6] px-2 py-0.5 rounded-full border border-[rgba(0,149,246,0.2)]">✅ Verified</span>
+                    <span className="text-[10px] font-medium bg-[rgba(0,149,246,0.15)] text-[#0095f6] px-2 py-0.5 rounded-full border border-[rgba(0,149,246,0.2)]">âœ… Verified</span>
                   )}
                   {preview.is_business && (
-                    <span className="text-[10px] font-medium bg-[rgba(99,102,241,0.15)] text-[#6366f1] px-2 py-0.5 rounded-full border border-[rgba(99,102,241,0.2)]">💼 Business</span>
+                    <span className="text-[10px] font-medium bg-[rgba(99,102,241,0.15)] text-[#6366f1] px-2 py-0.5 rounded-full border border-[rgba(99,102,241,0.2)]">ðŸ’¼ Business</span>
                   )}
                   {!preview.has_profile_pic && preview.profile_pic_url && (
-                    <span className="text-[10px] font-medium bg-[rgba(234,179,8,0.15)] text-[#eab308] px-2 py-0.5 rounded-full border border-[rgba(234,179,8,0.2)]">⬜ Default Avatar</span>
+                    <span className="text-[10px] font-medium bg-[rgba(234,179,8,0.15)] text-[#eab308] px-2 py-0.5 rounded-full border border-[rgba(234,179,8,0.2)]">â¬œ Default Avatar</span>
                   )}
                 </div>
               </div>
@@ -651,7 +657,7 @@ export default function ReviewPage() {
               {/* External URL */}
               {preview.external_url && (
                 <div className="text-sm">
-                  <span className="text-[#52525b]">🔗 </span>
+                  <span className="text-[#52525b]">ðŸ”— </span>
                   <a href={preview.external_url} target="_blank" rel="noopener noreferrer" className="text-[#0095f6] hover:underline">
                     {preview.external_url.replace(/^https?:\/\//, '').slice(0, 40)}
                   </a>
@@ -678,7 +684,7 @@ export default function ReviewPage() {
                         key={i}
                         className="text-[11px] font-medium bg-[rgba(239,68,68,0.1)] text-[#ef4444]/80 px-2 py-1 rounded-md border border-[rgba(239,68,68,0.1)]"
                       >
-                        🚩 {reason}
+                        ðŸš© {reason}
                       </span>
                     ))}
                   </div>
@@ -688,7 +694,7 @@ export default function ReviewPage() {
               {preview.suspicion_reasons.length === 0 && (
                 <div className="bg-[rgba(34,197,94,0.06)] border border-[rgba(34,197,94,0.15)] rounded-xl p-4">
                   <p className="text-sm text-[#22c55e] flex items-center gap-1.5">
-                    ✅ No suspicion flags raised
+                    âœ… No suspicion flags raised
                   </p>
                 </div>
               )}
@@ -713,7 +719,7 @@ export default function ReviewPage() {
                       <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
                       <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
                     </svg>
-                    <span className="text-xs text-[#a1a1aa]">🤖 AI is analyzing this profile...</span>
+                    <span className="text-xs text-[#a1a1aa]">ðŸ¤– AI is analyzing this profile...</span>
                   </div>
                 )}
 
@@ -740,10 +746,10 @@ export default function ReviewPage() {
                         aiResult.verdict === "real" ? "text-[#22c55e]" :
                         "text-[#52525b]"
                       }`}>
-                        {aiResult.verdict === "bot" ? "🤖 Bot" :
-                         aiResult.verdict === "suspicious" ? "⚠️ Suspicious" :
-                         aiResult.verdict === "real" ? "✅ Real Person" :
-                         "❓ Unknown"}
+                        {aiResult.verdict === "bot" ? "ðŸ¤– Bot" :
+                         aiResult.verdict === "suspicious" ? "âš ï¸ Suspicious" :
+                         aiResult.verdict === "real" ? "âœ… Real Person" :
+                         "â“ Unknown"}
                       </span>
                       <div className="flex-1 h-1.5 rounded-full bg-[#27272a] overflow-hidden max-w-[80px]">
                         <div
@@ -798,384 +804,6 @@ export default function ReviewPage() {
                   Close
                 </button>
               </div>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Unfollow Dialog */}
-      {showUnfollowDialog && (
-        <div
-          className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4"
-          onClick={(e) => { if (e.target === e.currentTarget) setShowUnfollowDialog(false); }}
-        >
-          <div className="card w-full max-w-lg p-0 animate-in fade-in zoom-in-95 duration-150 overflow-hidden">
-            {/* Tabs */}
-            <div className="flex border-b border-[#27272a]">
-              <button
-                className={`flex-1 py-3 text-sm font-medium transition-colors relative ${unfollowTab === "manual" ? "text-white" : "text-[#52525b] hover:text-[#a1a1aa]"}`}
-                onClick={() => setUnfollowTab("manual")}
-              >
-                <Terminal size={14} className="inline mr-1.5" />
-                Manual
-                {unfollowTab === "manual" && (
-                  <div className="absolute bottom-0 left-0 right-0 h-0.5 bg-[#8b5cf6]" />
-                )}
-              </button>
-              <button
-                className={`flex-1 py-3 text-sm font-medium transition-colors relative ${unfollowTab === "auto" ? "text-white" : "text-[#52525b] hover:text-[#a1a1aa]"}`}
-                onClick={() => setUnfollowTab("auto")}
-              >
-                <Rocket size={14} className="inline mr-1.5" />
-                Auto-Run
-                {unfollowTab === "auto" && (
-                  <div className="absolute bottom-0 left-0 right-0 h-0.5 bg-[#ec4899]" />
-                )}
-              </button>
-            </div>
-
-            <div className="p-6">
-              {/* ── MANUAL TAB ── */}
-              {unfollowTab === "manual" && (
-                <div className="text-center">
-                  <div className="w-12 h-12 rounded-full bg-gradient-to-br from-[#ec4899] to-[#8b5cf6] flex items-center justify-center mx-auto mb-3">
-                    <Terminal size={22} className="text-white" />
-                  </div>
-
-                  <h2 className="text-lg font-semibold text-white mb-1">Manual Unfollow</h2>
-                  <p className="text-sm text-[#a1a1aa] mb-4">
-                    <strong className="text-white text-lg">{unfollowCount}</strong> approved accounts
-                  </p>
-
-                  <div className="bg-[#121214] rounded-lg p-3 mb-3 text-left">
-                    <div className="flex items-center justify-between mb-2">
-                      <span className="text-xs font-semibold uppercase tracking-wider text-[#52525b]">
-                        <Terminal size={12} className="inline mr-1" />
-                        Run this command
-                      </span>
-                      <button
-                        className="text-xs text-[#6366f1] hover:text-[#818cf8] flex items-center gap-1"
-                        onClick={() => {
-                          navigator.clipboard.writeText(`node scripts/unfollow-brave.mjs to-unfollow.json`);
-                          setCopied(true);
-                          setTimeout(() => setCopied(false), 2000);
-                        }}
-                      >
-                        <Copy size={12} /> {copied ? "Copied!" : "Copy"}
-                      </button>
-                    </div>
-                    <code className="block text-sm text-[#22d3ee] font-mono bg-black/40 rounded p-2 break-all">
-                      node scripts/unfollow-brave.mjs to-unfollow.json
-                    </code>
-                  </div>
-
-                  <div className="bg-[#121214] rounded-lg p-3 mb-4 text-left">
-                    <span className="text-xs font-semibold uppercase tracking-wider text-[#52525b]">
-                      🔥 Furious mode (faster, higher risk)
-                    </span>
-                    <code className="block text-sm text-[#22d3ee] font-mono bg-black/40 rounded p-2 mt-1 break-all">
-                      node scripts/unfollow-brave.mjs to-unfollow.json -f
-                    </code>
-                  </div>
-
-                  <div className="text-xs text-[#52525b] mb-5 space-y-1">
-                    <p>✅ File <strong className="text-[#a1a1aa]">to-unfollow.json</strong> has been downloaded</p>
-                    <p>📂 Run the command from the project folder in your terminal</p>
-                  </div>
-
-                  <div className="flex gap-2">
-                    <button className="btn btn-primary flex-1 justify-center" onClick={() => setShowUnfollowDialog(false)}>
-                      Got it!
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {/* ── AUTO-RUN TAB ── */}
-              {unfollowTab === "auto" && (
-                <div className="text-center">
-                  <div className={`w-12 h-12 rounded-full flex items-center justify-center mx-auto mb-3 ${unfollowState.status === "running" ? "bg-[#22c55e]" : unfollowState.status === "done" ? "bg-[#8b5cf6]" : unfollowState.status === "error" || unfollowState.blocked ? "bg-[#ef4444]" : unfollowState.status === "stopped" ? "bg-[#eab308]" : "bg-gradient-to-br from-[#ec4899] to-[#8b5cf6]"}`}>
-                    {unfollowState.status === "running" ? (
-                      <svg className="animate-spin h-6 w-6 text-white" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
-                        <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
-                        <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
-                      </svg>
-                    ) : unfollowState.status === "done" ? (
-                      <Rocket size={22} className="text-white" />
-                    ) : unfollowState.blocked ? (
-                      <span className="text-white text-xl">🚫</span>
-                    ) : (
-                      <Rocket size={22} className="text-white" />
-                    )}
-                  </div>
-
-                  <h2 className="text-lg font-semibold text-white mb-1">
-                    {unfollowState.status === "idle" && "Auto-Run Unfollow"}
-                    {unfollowState.status === "running" && "Running..."}
-                    {unfollowState.status === "done" && "All Done! 🎉"}
-                    {unfollowState.status === "stopped" && "Stopped"}
-                    {(unfollowState.status === "error" || unfollowState.blocked) && "Stopped"}
-                  </h2>
-                  <p className="text-sm text-[#a1a1aa] mb-4">
-                    <strong className="text-white text-lg">{unfollowCount}</strong> approved accounts
-                  </p>
-
-                  {/* Live progress stats */}
-                  {(unfollowState.status === "running" || unfollowState.status === "done" || unfollowState.status === "stopped") && (
-                    <div className="grid grid-cols-3 gap-2 mb-3">
-                      <div className="bg-[rgba(34,197,94,0.08)] border border-[rgba(34,197,94,0.15)] rounded-lg p-2.5">
-                        <div className="text-lg font-bold text-[#22c55e]">{unfollowState.removed}</div>
-                        <div className="text-[10px] text-[#22c55e]/70 uppercase tracking-wider">Removed</div>
-                      </div>
-                      <div className="bg-[rgba(234,179,8,0.08)] border border-[rgba(234,179,8,0.15)] rounded-lg p-2.5">
-                        <div className="text-lg font-bold text-[#eab308]">{unfollowState.skipped}</div>
-                        <div className="text-[10px] text-[#eab308]/70 uppercase tracking-wider">Skipped</div>
-                      </div>
-                      <div className={`rounded-lg p-2.5 ${unfollowState.errors > 0 ? "bg-[rgba(239,68,68,0.08)] border border-[rgba(239,68,68,0.15)]" : "bg-[#121214]"}`}>
-                        <div className={`text-lg font-bold ${unfollowState.errors > 0 ? "text-[#ef4444]" : "text-[#52525b]"}`}>{unfollowState.errors}</div>
-                        <div className={`text-[10px] uppercase tracking-wider ${unfollowState.errors > 0 ? "text-[#ef4444]/70" : "text-[#52525b]"}`}>Errors</div>
-                      </div>
-                    </div>
-                  )}
-
-                  {/* Live progress bar */}
-                  {unfollowState.status === "running" && unfollowState.total > 0 && (
-                    <div className="mb-3">
-                      <div className="flex items-center justify-between mb-1">
-                        <span className="text-xs text-[#a1a1aa]">
-                          {unfollowState.removed + unfollowState.skipped + unfollowState.errors} / {unfollowState.total}
-                        </span>
-                        <span className="text-xs text-[#a1a1aa]">
-                          {Math.round(((unfollowState.removed + unfollowState.skipped + unfollowState.errors) / unfollowState.total) * 100)}%
-                        </span>
-                      </div>
-                      <div className="w-full h-2 rounded-full bg-[#27272a] overflow-hidden">
-                        <div
-                          className="h-full rounded-full transition-all duration-300 ease-out"
-                          style={{
-                            width: `${((unfollowState.removed + unfollowState.skipped + unfollowState.errors) / unfollowState.total) * 100}%`,
-                            background: unfollowState.blocked
-                              ? 'linear-gradient(90deg, #ef4444, #dc2626)'
-                              : 'linear-gradient(90deg, #8b5cf6, #6366f1)',
-                          }}
-                        />
-                      </div>
-                    </div>
-                  )}
-
-                  {/* Block warning */}
-                  {unfollowState.blocked && (
-                    <div className="bg-[rgba(239,68,68,0.1)] border border-[rgba(239,68,68,0.2)] rounded-lg p-3 mb-3">
-                      <p className="text-xs font-semibold text-[#ef4444]">🚫 Instagram Block Detected</p>
-                      <p className="text-[11px] text-[#ef4444]/80 mt-0.5">
-                        Script stopped automatically. Wait a few hours then resume with --resume.
-                      </p>
-                    </div>
-                  )}
-
-                  {/* Status message */}
-                  {unfollowState.message && (
-                    <p className="text-xs text-[#a1a1aa] mb-3">{unfollowState.message}</p>
-                  )}
-
-                  {/* Log output */}
-                  {(unfollowState.status === "running" || unfollowState.status === "done" || unfollowState.status === "stopped" || unfollowState.blocked) && (
-                    <div className="bg-black/60 rounded-lg mb-4 text-left max-h-[180px] overflow-y-auto">
-                      <div className="p-2.5 space-y-0.5">
-                        {unfollowState.logs.slice(-20).map((log, i) => (
-                          <p key={i} className={`text-[11px] font-mono leading-relaxed ${log.stderr ? "text-[#ef4444]/70" : "text-[#a1a1aa]/80"}`}>
-                            {log.text}
-                          </p>
-                        ))}
-                        {unfollowState.status === "running" && (
-                          <p className="text-[11px] font-mono text-[#6366f1] animate-pulse">▌</p>
-                        )}
-                      </div>
-                    </div>
-                  )}
-
-                  {/* Start From options (only when idle) */}
-                  {unfollowState.status === "idle" && (
-                    <div className="bg-[#121214] rounded-lg p-3 mb-3 text-left space-y-2.5">
-                      <p className="text-[10px] font-semibold uppercase tracking-wider text-[#52525b]">Start From</p>
-
-                      <label className="flex items-center gap-2 cursor-pointer">
-                        <input
-                          type="radio"
-                          name="startFrom"
-                          className="accent-[#6366f1]"
-                          checked={startFrom === "first"}
-                          onChange={() => setStartFrom("first")}
-                        />
-                        <span className="text-xs text-[#a1a1aa]">First account</span>
-                      </label>
-
-                      <label className="flex items-center gap-2 cursor-pointer">
-                        <input
-                          type="radio"
-                          name="startFrom"
-                          className="accent-[#6366f1]"
-                          checked={startFrom !== "first" && startFrom.type === "username"}
-                          onChange={() => { setStartFrom({ type: "username", value: startFromUsername }); }}
-                        />
-                        <span className="text-xs text-[#a1a1aa]">From username: </span>
-                        <input
-                          type="text"
-                          placeholder="@username"
-                          className="input text-xs py-1 px-2 w-28"
-                          value={startFromUsername}
-                          onClick={() => setStartFrom({ type: "username", value: startFromUsername })}
-                          onChange={(e) => {
-                            setStartFromUsername(e.target.value)
-                            setStartFrom({ type: "username", value: e.target.value })
-                          }}
-                        />
-                      </label>
-
-                      <label className="flex items-center gap-2 cursor-pointer">
-                        <input
-                          type="radio"
-                          name="startFrom"
-                          className="accent-[#6366f1]"
-                          checked={startFrom !== "first" && startFrom.type === "number"}
-                          onChange={() => { const n = parseInt(startFromNumber) || 1; setStartFrom({ type: "number", value: n }); }}
-                        />
-                        <span className="text-xs text-[#a1a1aa]">From account #: </span>
-                        <input
-                          type="number"
-                          min="1"
-                          max={unfollowCount}
-                          placeholder="1"
-                          className="input text-xs py-1 px-2 w-20"
-                          value={startFromNumber}
-                          onClick={() => { const n = parseInt(startFromNumber) || 1; setStartFrom({ type: "number", value: n }); }}
-                          onChange={(e) => {
-                            setStartFromNumber(e.target.value)
-                            const n = parseInt(e.target.value) || 1
-                            setStartFrom({ type: "number", value: n })
-                          }}
-                        />
-                        <span className="text-[10px] text-[#52525b]">/ {unfollowCount}</span>
-                      </label>
-                    </div>
-                  )}
-
-                  {/* Info card about already-unfollowed check */}
-                  <div className="bg-[rgba(99,102,241,0.06)] border border-[rgba(99,102,241,0.15)] rounded-lg p-3 mb-3 text-left">
-                    <div className="flex items-start gap-2.5">
-                      <div className="w-7 h-7 rounded-full bg-[rgba(99,102,241,0.15)] flex items-center justify-center shrink-0 mt-0.5">
-                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#818cf8" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                          <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/>
-                          <circle cx="9" cy="7" r="4"/>
-                          <path d="M22 21v-2a4 4 0 0 0-3-3.87"/>
-                          <path d="M16 3.13a4 4 0 0 1 0 7.75"/>
-                        </svg>
-                      </div>
-                      <div>
-                        <p className="text-xs font-semibold text-[#818cf8]">Follower Cross-Check</p>
-                        <p className="text-[11px] text-[#a1a1aa] mt-0.5 leading-relaxed">
-                          Before unfollowing each account, the script checks your live followers list.
-                          If they <strong className="text-[#a1a1aa]">no longer follow you</strong>, they'll be skipped automatically.
-                          This saves unnecessary API calls and keeps your account safe.
-                        </p>
-                        <div className="mt-1.5 flex items-center gap-2 text-[11px] text-[#52525b]">
-                          <span className="text-[#22c55e]">✅ {unfollowCount} approved</span>
-                          <span className="text-[#52525b]">·</span>
-                          <span className="text-[#818cf8]">↪️ Live check on Instagram</span>
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Furious mode toggle (always visible) */}
-                  <label className="flex items-center justify-center gap-2 mb-3 cursor-pointer select-none">
-                    <div className="relative">
-                      <input
-                        type="checkbox"
-                        className="sr-only"
-                        checked={furiousMode}
-                        onChange={(e) => {
-                          const newVal = e.target.checked
-                          setFuriousMode(newVal)
-                          // If running, restart with new setting (progress is saved)
-                          if (unfollowState.status === "running") {
-                            stopUnfollow()
-                            setTimeout(() => startUnfollow(unfollowAccounts, newVal, startFrom), 500)
-                          }
-                        }}
-                      />
-                      <div className={`w-9 h-5 rounded-full transition-colors ${furiousMode ? 'bg-[#ec4899]' : 'bg-[#27272a]'}`}>
-                        <div className={`w-3.5 h-3.5 rounded-full bg-white transition-transform mt-0.5 ${furiousMode ? 'translate-x-[18px]' : 'translate-x-[3px]'}`} />
-                      </div>
-                    </div>
-                    <span className={`text-xs font-medium ${furiousMode ? 'text-[#ec4899]' : 'text-[#52525b]'}`}>
-                      🔥 Furious Mode — {furiousMode ? 'faster pace' : 'normal pace'}
-                    </span>
-                  </label>
-
-                  {/* Skip already-unfollowed toggle */}
-                  <label className="flex items-center justify-center gap-2 mb-4 cursor-pointer select-none">
-                    <div className="relative">
-                      <input
-                        type="checkbox"
-                        className="sr-only"
-                        checked={skipAlreadyUnfollowed}
-                        onChange={(e) => setSkipAlreadyUnfollowed(e.target.checked)}
-                      />
-                      <div className={`w-9 h-5 rounded-full transition-colors ${skipAlreadyUnfollowed ? 'bg-[#818cf8]' : 'bg-[#27272a]'}`}>
-                        <div className={`w-3.5 h-3.5 rounded-full bg-white transition-transform mt-0.5 ${skipAlreadyUnfollowed ? 'translate-x-[18px]' : 'translate-x-[3px]'}`} />
-                      </div>
-                    </div>
-                    <span className={`text-xs font-medium ${skipAlreadyUnfollowed ? 'text-[#818cf8]' : 'text-[#52525b]'}`}>
-                      ↪️ Skip already unfollowed — {skipAlreadyUnfollowed ? 'tracked separately' : 'counted as skipped'}
-                    </span>
-                  </label>
-
-                  {/* Action buttons */}
-                  <div className="flex gap-2">
-                    {unfollowState.status === "idle" && (
-                      <>
-                        <button
-                          className="btn flex-1 justify-center bg-gradient-to-r from-[#ec4899] to-[#8b5cf6] text-white hover:from-[#db2777] hover:to-[#7c3aed]"
-                          onClick={() => startUnfollow(unfollowAccounts, furiousMode, startFrom, skipAlreadyUnfollowed)}
-                        >
-                          <Rocket size={14} /> Start Auto-Run
-                        </button>
-                        <button
-                          className="btn btn-ghost flex-1 justify-center"
-                          onClick={() => setUnfollowTab("manual")}
-                        >
-                          Use Manual Instead
-                        </button>
-                      </>
-                    )}
-                    {unfollowState.status === "running" && (
-                      <button
-                        className="btn flex-1 justify-center bg-[#ef4444] text-white hover:bg-[#dc2626]"
-                        onClick={stopUnfollow}
-                      >
-                        <X size={14} /> Stop
-                      </button>
-                    )}
-                    {(unfollowState.status === "done" || unfollowState.status === "stopped" || unfollowState.status === "error" || unfollowState.blocked) && (
-                      <>
-                        <button
-                          className="btn btn-primary flex-1 justify-center"
-                          onClick={() => { resetUnfollow(); startUnfollow(unfollowAccounts, furiousMode, startFrom, skipAlreadyUnfollowed); }}
-                        >
-                          <Rocket size={14} /> Run Again
-                        </button>
-                        <button
-                          className="btn btn-ghost"
-                          onClick={() => setShowUnfollowDialog(false)}
-                        >
-                          Close
-                        </button>
-                      </>
-                    )}
-                  </div>
-                </div>
-              )}
             </div>
           </div>
         </div>

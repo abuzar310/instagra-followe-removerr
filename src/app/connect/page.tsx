@@ -45,13 +45,23 @@ export default function ConnectPage() {
   const script = generateScraperScript()
 
   // ── Clear ──
-  const resetAll = () => {
+  const resetAll = (opts?: { resetMode?: boolean }) => {
     if (abortRef.current) abortRef.current.abort()
     setConnectStatus("idle")
     setLogs([])
     setFetchProgress({ phase: "", count: 0 })
     setError("")
-    setQuickMode("api")
+    if (opts?.resetMode) setQuickMode("api")
+  }
+
+  const stopConnect = async () => {
+    abortRef.current?.abort()
+    try {
+      await fetch("/api/instagram/cancel", { method: "POST" })
+    } catch {}
+    setConnectStatus("error")
+    setError("Stopped by user")
+    setLogs((prev) => [...prev, "⏹ Stopped — browser/process cleanup requested"])
   }
 
   // ── Read SSE stream ──
@@ -90,6 +100,7 @@ export default function ConnectPage() {
 
     const abort = new AbortController()
     abortRef.current = abort
+    let authErrorMsg = ""
 
     try {
       // Step 1: Auth
@@ -111,7 +122,12 @@ export default function ConnectPage() {
       })
 
       if (!authRes.ok) {
-        setError(`Auth failed: HTTP ${authRes.status}`)
+        let msg = `Auth failed: HTTP ${authRes.status}`
+        try {
+          const j = await authRes.json()
+          if (j?.error) msg = j.error
+        } catch {}
+        setError(msg)
         setConnectStatus("error")
         return
       }
@@ -124,21 +140,26 @@ export default function ConnectPage() {
           myUsername = data.username
           setLogs((prev) => [...prev, `✅ Authenticated as @${myUsername}`])
         } else if (type === "error") {
+          authErrorMsg = data.message
           setError(data.message)
           setConnectStatus("error")
         }
       })
 
       if (!cookies) {
-        setError("Authentication failed — no session received. Instagram may have blocked the request or the browser closed too quickly.")
+        if (abort.signal.aborted) return
+        // Keep the specific SSE error if we already got one
+        if (!authErrorMsg) {
+          setError("Authentication failed — no session received. Instagram may have blocked the request or the browser closed too quickly.")
+          setLogs((prev) => [...prev, "❌ Authentication stream ended without receiving session cookies."])
+        }
         setConnectStatus("error")
-        setLogs((prev) => [...prev, "❌ Authentication stream ended without receiving session cookies."])
         return
       }
 
-      // Step 2: Fetch followers/following
+      // Step 2: Fetch followers only
       setConnectStatus("fetch")
-      setLogs((prev) => [...prev, "📡 Fetching followers & following..."])
+      setLogs((prev) => [...prev, "📡 Fetching followers..."])
 
       const fetchRes = await fetch("/api/instagram/fetch", {
         method: "POST",
@@ -168,28 +189,39 @@ export default function ConnectPage() {
         }
       })
 
-      if (!fetchData) return
+      if (!fetchData) {
+        if (abort.signal.aborted) return
+        return
+      }
 
       // Step 3: Import
       setConnectStatus("import")
       setLogs((prev) => [...prev, "📦 Importing data..."])
 
       const followers = fetchData.followers || []
-      const following = fetchData.following || []
 
-      if (followers.length === 0 && following.length === 0) {
-        setError("Instagram returned 0 results. Your session may have expired.")
+      if (followers.length === 0) {
+        setError("Instagram returned 0 followers. Your session may have expired.")
         setConnectStatus("error")
         return
+      }
+
+      if (fetchData.truncated) {
+        setLogs((prev) => [...prev, "⚠️ List was truncated — import may be incomplete."])
       }
 
       // Use the store's proven import function (handles whitelist, scoring, duplicates)
       const { importFollowers } = await import("@/lib/store")
       const importResult = importFollowers(followers, `instagram-${loginMethod}`)
 
-      setResult({ followersCount: followers.length, followingCount: following.length, skippedWhitelisted: importResult.skippedWhitelisted })
+      setResult({ followersCount: followers.length, followingCount: 0, skippedWhitelisted: importResult.skippedWhitelisted })
       setConnectStatus("done")
-      setLogs((prev) => [...prev, `✅ Done! ${importResult.count} new profiles imported.`])
+      setLogs((prev) => [
+        ...prev,
+        `✅ Done! ${importResult.count} new profiles imported` +
+          (importResult.deduped ? ` (${importResult.deduped} duplicates skipped)` : "") +
+          ".",
+      ])
     } catch (err: any) {
       if (err.name !== "AbortError") {
         setError(err.message || "Connection failed")
@@ -211,7 +243,9 @@ export default function ConnectPage() {
 
   // ── Smart Collect handler ──
   const handleSmartCollect = async () => {
+    // Preserve collect mode — do not flip back to API
     resetAll()
+    setQuickMode("collect")
     setConnectStatus("auth")
     setError("")
     setLogs(["🔄 Starting Smart Collect..."])
@@ -228,12 +262,18 @@ export default function ConnectPage() {
       })
 
       if (!res.ok) {
-        setError(`Smart Collect failed: HTTP ${res.status}`)
+        let msg = `Smart Collect failed: HTTP ${res.status}`
+        try {
+          const j = await res.json()
+          if (j?.error) msg = j.error
+        } catch {}
+        setError(msg)
         setConnectStatus("error")
         return
       }
 
       let collectedData: any = null
+      let collectError = ""
 
       await readStream(res, (type, data) => {
         if (type === "log") {
@@ -243,13 +283,15 @@ export default function ConnectPage() {
         } else if (type === "done") {
           collectedData = data
         } else if (type === "error") {
+          collectError = data.message
           setError(data.message)
           setConnectStatus("error")
         }
       })
 
       if (!collectedData || !collectedData.followers) {
-        setError("Smart Collect returned no data.")
+        if (abort.signal.aborted) return
+        if (!collectError) setError("Smart Collect returned no data.")
         setConnectStatus("error")
         return
       }
@@ -257,6 +299,9 @@ export default function ConnectPage() {
       // Import collected followers
       setConnectStatus("import")
       setLogs((prev) => [...prev, `📦 Importing ${collectedData.followers.length} followers...`])
+      if (collectedData.truncated) {
+        setLogs((prev) => [...prev, "⚠️ Collect hit a page cap — list may be incomplete."])
+      }
 
       const { importFollowers } = await import("@/lib/store")
       const result = importFollowers(collectedData.followers, "smart-collect")
@@ -267,7 +312,12 @@ export default function ConnectPage() {
         skippedWhitelisted: result.skippedWhitelisted,
       })
       setConnectStatus("done")
-      setLogs((prev) => [...prev, `✅ Done! ${result.count} followers imported.`])
+      setLogs((prev) => [
+        ...prev,
+        `✅ Done! ${result.count} followers imported` +
+          (result.deduped ? ` (${result.deduped} duplicates skipped)` : "") +
+          ".",
+      ])
     } catch (err: any) {
       if (err.name !== "AbortError") {
         setError(err.message || "Smart Collect failed")
@@ -284,17 +334,16 @@ export default function ConnectPage() {
 
     let data: any
     try { data = JSON.parse(text) } catch { setError("Invalid JSON."); setImporting(false); return }
-    if (!data.followers && !data.following) { setError("Not Instagram data."); setImporting(false); return }
+    if (!data.followers) { setError("Not Instagram followers data."); setImporting(false); return }
 
     const followers = data.followers || []
-    const following = data.following || []
-    if (followers.length === 0 && following.length === 0) { setError("0 results."); setImporting(false); return }
+    if (followers.length === 0) { setError("0 followers."); setImporting(false); return }
 
     // Use the store's proven import function (handles whitelist, scoring, duplicates)
     const { importFollowers } = await import("@/lib/store")
     const importResult = importFollowers(followers, "instagram-connect")
 
-    setResult({ followersCount: followers.length, followingCount: following.length, skippedWhitelisted: importResult.skippedWhitelisted })
+    setResult({ followersCount: followers.length, followingCount: 0, skippedWhitelisted: importResult.skippedWhitelisted })
     setScriptStep("done")
     setImporting(false)
   }
@@ -313,7 +362,7 @@ export default function ConnectPage() {
       <div>
         <h1 className="text-xl font-semibold text-white">Connect Instagram</h1>
         <p className="text-sm text-[#a1a1aa] mt-0.5">
-          Import your followers & following to review and clean up.
+          Import your followers to review and clean up.
         </p>
       </div>
 
@@ -397,7 +446,7 @@ export default function ConnectPage() {
                     <Search size={18} />
                     <div className="text-left">
                       <div className="text-sm font-medium">Collect Mode</div>
-                      <div className="text-[11px] opacity-60">Alphabet search — no rate limits</div>
+                      <div className="text-[11px] opacity-60">Search a–z — no scroll, no rate limits</div>
                     </div>
                   </button>
                 </div>
@@ -409,7 +458,7 @@ export default function ConnectPage() {
                   </div>
                   <div className="flex items-start gap-3">
                     <div className="w-6 h-6 rounded-full bg-[rgba(99,102,241,0.1)] text-[#818cf8] flex items-center justify-center text-xs font-bold shrink-0">2</div>
-                    <div><span className="text-white">A browser window opens briefly</span><span className="text-[#a1a1aa]">{quickMode === "collect" ? " — scrolls through each letter (a-z, 0-9) in followers" : " — captures your Instagram session"}</span></div>
+                    <div><span className="text-white">A browser window opens briefly</span><span className="text-[#a1a1aa]">{quickMode === "collect" ? " — searches a–z / 0–9 in the followers search box (no scroll)" : " — captures your Instagram session"}</span></div>
                   </div>
                   <div className="flex items-start gap-3">
                     <div className="w-6 h-6 rounded-full bg-[rgba(99,102,241,0.1)] text-[#818cf8] flex items-center justify-center text-xs font-bold shrink-0">3</div>
@@ -426,7 +475,7 @@ export default function ConnectPage() {
                     {quickMode === "collect" ? "Start Collecting" : "Quick Connect"}
                   </button>
                   {connectStatus === "error" && (
-                    <button className="btn btn-ghost" onClick={resetAll}>Dismiss</button>
+                    <button className="btn btn-ghost" onClick={() => resetAll()}>Dismiss</button>
                   )}
                 </div>
               </>
@@ -435,7 +484,7 @@ export default function ConnectPage() {
                 status={connectStatus}
                 logs={logs}
                 fetchProgress={fetchProgress}
-                onStop={() => { abortRef.current?.abort(); setConnectStatus("error") }}
+                onStop={stopConnect}
               />
             )}
           </div>
@@ -510,7 +559,7 @@ export default function ConnectPage() {
                     Login & Fetch
                   </button>
                   {connectStatus === "error" && (
-                    <button className="btn btn-ghost" onClick={resetAll}>Dismiss</button>
+                    <button className="btn btn-ghost" onClick={() => resetAll({ resetMode: true })}>Dismiss</button>
                   )}
                 </div>
               </>
@@ -519,7 +568,7 @@ export default function ConnectPage() {
                 status={connectStatus}
                 logs={logs}
                 fetchProgress={fetchProgress}
-                onStop={() => { abortRef.current?.abort(); setConnectStatus("error") }}
+                onStop={stopConnect}
               />
             )}
           </div>
@@ -564,7 +613,7 @@ export default function ConnectPage() {
             <div className="space-y-4">
               <div className="card p-6">
                 <h3 className="text-base font-semibold text-white mb-1">Step 1: Copy the script</h3>
-                <p className="text-sm text-[#a1a1aa] mb-4">Fetches your followers and following using your live Instagram session.</p>
+                <p className="text-sm text-[#a1a1aa] mb-4">Fetches your followers using your live Instagram session.</p>
 
                 <div className="bg-[#121214] rounded-xl p-4 mb-4 space-y-2 text-sm">
                   <div className="flex items-start gap-3">
@@ -663,8 +712,7 @@ export default function ConnectPage() {
           </div>
           <h3 className="text-lg font-semibold text-white mb-1">Data Imported!</h3>
           <p className="text-sm text-[#a1a1aa] mb-6">
-            Fetched <strong>{result!.followersCount}</strong> followers and{" "}
-            <strong>{result!.followingCount}</strong> following —{" "}
+            Fetched <strong>{result!.followersCount}</strong> followers —{" "}
             <strong>{flaggedCount}</strong> flagged as suspicious
             {result!.skippedWhitelisted > 0 && (
               <span className="block mt-1 text-[#22c55e]">
@@ -691,7 +739,7 @@ export default function ConnectPage() {
       <div className="card p-5">
         <h3 className="text-sm font-semibold text-white/80 mb-2">🔒 How it works</h3>
         <ul className="text-sm text-[#a1a1aa] space-y-1.5 leading-relaxed">
-          <li>• <strong>Quick Connect:</strong> Two modes — API (fast) or Collect (alphabet search a-z, no rate limits)</li>
+          <li>• <strong>Quick Connect:</strong> Two modes — API (fast) or Collect (search a–z in followers box, no scroll)</li>
           <li>• <strong>Manual Login:</strong> Fills your credentials in a browser window — handles 2FA automatically</li>
           <li>• <strong>DevTools Script:</strong> Runs in your browser console — most reliable for large accounts</li>
           <li>• Nothing is stored on any server — all data stays in your browser's localStorage</li>

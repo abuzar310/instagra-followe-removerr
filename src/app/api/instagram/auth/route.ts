@@ -1,8 +1,13 @@
 import { NextRequest } from "next/server"
-import { chromium } from "playwright"
+import { chromium, type BrowserContext } from "playwright"
 import { execSync } from "child_process"
 import { existsSync } from "fs"
 import { join } from "path"
+import {
+  tryAcquireBrowserLock,
+  updateBrowserLockCancel,
+  releaseBrowserLock,
+} from "@/lib/browser-lock"
 
 /* ── POST /api/instagram/auth ──
  * Login to Instagram via Playwright. Two methods:
@@ -17,30 +22,29 @@ import { join } from "path"
  *
  * Body: { method: "quick" | "manual", username?: string, password?: string }
  * Returns: SSE stream
- *   event: log     { text: string }
- *   event: cookies { sessionid, csrftoken, ds_user_id, username, user_id }
- *   event: error   { message: string }
  */
 
-// ── Find browser profile (Brave first, then Chrome) ──
 function getBrowserInfo() {
-  const username = process.env.USERNAME || "Default"
-  const home = `C:\\Users\\${username}`
+  // Use USERPROFILE at runtime — avoid hardcoded C:\Users\... strings so Turbopack
+  // does not try to statically read those directories during next build.
+  const home = process.env.USERPROFILE || process.env.HOME || ""
+  if (!home) return null
 
-  // Try Brave first
-  const braveDir = `${home}\\AppData\\Local\\BraveSoftware\\Brave-Browser\\User Data`
+  const braveDir = join(home, "AppData", "Local", "BraveSoftware", "Brave-Browser", "User Data")
   if (existsSync(join(braveDir, "Default"))) {
+    const pf = process.env.ProgramFiles || ""
     return {
       name: "Brave",
       userDataDir: braveDir,
       processName: "brave.exe",
-      executablePath: `C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe`,
-      altExecutablePath: `${home}\\AppData\\Local\\BraveSoftware\\Brave-Browser\\Application\\brave.exe`,
+      executablePath: pf
+        ? join(pf, "BraveSoftware", "Brave-Browser", "Application", "brave.exe")
+        : null,
+      altExecutablePath: join(home, "AppData", "Local", "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
     }
   }
 
-  // Fallback to Chrome
-  const chromeDir = `${home}\\AppData\\Local\\Google\\Chrome\\User Data`
+  const chromeDir = join(home, "AppData", "Local", "Google", "Chrome", "User Data")
   if (existsSync(join(chromeDir, "Default"))) {
     return { name: "Chrome", userDataDir: chromeDir, processName: "chrome.exe", executablePath: null, altExecutablePath: null }
   }
@@ -48,7 +52,6 @@ function getBrowserInfo() {
   return null
 }
 
-// ── SSE helpers ──
 function send(controller: ReadableStreamDefaultController, type: string, data: any) {
   try {
     const encoder = new TextEncoder()
@@ -74,10 +77,34 @@ export async function POST(req: NextRequest) {
     })
   }
 
+  const lock = tryAcquireBrowserLock("auth")
+  if (!lock.ok) {
+    return new Response(
+      JSON.stringify({ error: `Browser busy with ${lock.owner}. Stop that job first or wait.` }),
+      { status: 409, headers: { "content-type": "application/json" } },
+    )
+  }
+
   const stream = new ReadableStream({
     start: async (controller) => {
+      let context: BrowserContext | null = null
+      let cancelled = false
+
+      const cleanup = async () => {
+        cancelled = true
+        if (context) {
+          try { await context.close() } catch {}
+          context = null
+        }
+        releaseBrowserLock("auth")
+      }
+
+      updateBrowserLockCancel("auth", () => { void cleanup() })
+
+      const onAbort = () => { void cleanup() }
+      req.signal.addEventListener("abort", onAbort)
+
       try {
-        // ── 1. Find browser profile ──
         send(controller, "log", { text: "🔍 Looking for browser profile..." })
         const browserInfo = getBrowserInfo()
         if (!browserInfo) {
@@ -87,9 +114,9 @@ export async function POST(req: NextRequest) {
         }
         send(controller, "log", { text: `📁 Found ${browserInfo.name} profile` })
 
-        // ── 2. Kill running browser instances (needed for persistent context) ──
+        if (cancelled || req.signal.aborted) return
+
         if (method === "quick") {
-          // Only kill for quick method (manual needs browser running for 2FA flow)
           send(controller, "log", { text: `🔌 Closing running ${browserInfo.name} instances...` })
           try {
             execSync(`taskkill /F /IM ${browserInfo.processName}`, { stdio: "pipe", windowsHide: true })
@@ -97,7 +124,8 @@ export async function POST(req: NextRequest) {
           } catch {}
         }
 
-        // ── 3. Launch browser ──
+        if (cancelled || req.signal.aborted) return
+
         send(controller, "log", { text: `🚀 Opening ${browserInfo.name} with your profile...` })
 
         const launchOpts: any = {
@@ -115,7 +143,6 @@ export async function POST(req: NextRequest) {
           launchOpts.executablePath = browserInfo.altExecutablePath
         }
 
-        let context
         try {
           context = await chromium.launchPersistentContext(browserInfo.userDataDir, launchOpts)
         } catch (e: any) {
@@ -125,38 +152,41 @@ export async function POST(req: NextRequest) {
           context = await chromium.launchPersistentContext(browserInfo.userDataDir, launchOpts)
         }
 
-        if (!context) {
-          send(controller, "error", { message: "Failed to launch browser." })
+        if (!context || cancelled || req.signal.aborted) {
+          if (!cancelled && !req.signal.aborted) {
+            send(controller, "error", { message: "Failed to launch browser." })
+          }
           try { controller.close() } catch {}
           return
         }
 
+        updateBrowserLockCancel("auth", () => { void cleanup() })
+
         const page = await context.newPage()
 
-        // Hide automation signals
         await page.addInitScript(() => {
           Object.defineProperty(navigator, "webdriver", { get: () => undefined })
           ;(window as any).chrome = { runtime: {} }
         })
 
-        // ── 4. Go to Instagram ──
         send(controller, "log", { text: "🌐 Opening Instagram..." })
         try {
           await page.goto("https://www.instagram.com/", { waitUntil: "domcontentloaded", timeout: 30000 })
         } catch {}
         await new Promise((r) => setTimeout(r, 4000))
 
-        // ── 5. Check logged-in status ──
+        if (cancelled || req.signal.aborted) return
+
         const isLoggedIn = await checkLoggedIn(page)
 
         if (method === "quick") {
           if (!isLoggedIn) {
             send(controller, "log", { text: "⚠️ Not logged in. Log in through the browser window — I'll wait..." })
             send(controller, "log", { text: "👀 Waiting for you to log in (up to 5 min)..." })
-            const loggedIn = await waitForLogin(page, 300000)
+            const loggedIn = await waitForLogin(page, 300000, () => cancelled || req.signal.aborted)
+            if (cancelled || req.signal.aborted) return
             if (!loggedIn) {
               send(controller, "error", { message: "Login timeout. Please try again." })
-              await context.close()
               try { controller.close() } catch {}
               return
             }
@@ -165,7 +195,6 @@ export async function POST(req: NextRequest) {
             send(controller, "log", { text: "✅ Already logged in!" })
           }
         } else {
-          // Manual login
           if (isLoggedIn) {
             send(controller, "log", { text: "✅ Already logged in!" })
           } else {
@@ -175,10 +204,10 @@ export async function POST(req: NextRequest) {
             send(controller, "log", { text: "👀 Waiting for login..." })
             send(controller, "log", { text: "ℹ️ If you have 2FA enabled, complete it in the browser window." })
 
-            const loggedIn = await waitForLogin(page, 300000)
+            const loggedIn = await waitForLogin(page, 300000, () => cancelled || req.signal.aborted)
+            if (cancelled || req.signal.aborted) return
             if (!loggedIn) {
               send(controller, "error", { message: "Login failed or timed out. Check your credentials and try again." })
-              await context.close()
               try { controller.close() } catch {}
               return
             }
@@ -186,7 +215,8 @@ export async function POST(req: NextRequest) {
           }
         }
 
-        // ── 6. Capture cookies ──
+        if (cancelled || req.signal.aborted) return
+
         send(controller, "log", { text: "🍪 Capturing session cookies..." })
         const allCookies = await context.cookies()
         const sessionid = allCookies.find((c: any) => c.name === "sessionid")?.value || ""
@@ -195,12 +225,10 @@ export async function POST(req: NextRequest) {
 
         if (!sessionid) {
           send(controller, "error", { message: "Could not get Instagram session cookie. Login may have failed." })
-          await context.close()
           try { controller.close() } catch {}
           return
         }
 
-        // Get user info — with a TIMEOUT so it doesn't hang forever
         send(controller, "log", { text: "👤 Getting your profile info..." })
         let myUsername = ""
         let userId = ""
@@ -223,7 +251,6 @@ export async function POST(req: NextRequest) {
           send(controller, "log", { text: "⚠️ API call timed out, falling back to URL detection..." })
         }
 
-        // Fallback: extract from URL
         if (!myUsername) {
           const url = page.url()
           const m = url.match(/instagram\.com\/([^\/\?#]+)/)
@@ -232,12 +259,13 @@ export async function POST(req: NextRequest) {
           }
         }
 
-        // Last resort: use ds_user_id cookie — we don't need username for fetch to work
         if (!userId) userId = ds_user_id
 
-        // ── 7. Close browser ──
         send(controller, "log", { text: "🔒 Closing browser..." })
         await context.close()
+        context = null
+
+        if (cancelled || req.signal.aborted) return
 
         send(controller, "log", { text: `👤 Logged in as @${myUsername}` })
         send(controller, "cookies", {
@@ -251,8 +279,13 @@ export async function POST(req: NextRequest) {
 
         try { controller.close() } catch {}
       } catch (err: any) {
-        send(controller, "error", { message: err.message || "Unknown error" })
+        if (!cancelled && !req.signal.aborted) {
+          send(controller, "error", { message: err.message || "Unknown error" })
+        }
         try { controller.close() } catch {}
+      } finally {
+        req.signal.removeEventListener("abort", onAbort)
+        await cleanup()
       }
     },
   })
@@ -266,9 +299,9 @@ export async function POST(req: NextRequest) {
   })
 }
 
-// ── Helper: Check if logged in ──
 async function checkLoggedIn(page: any): Promise<boolean> {
   try {
+    // Require real session cookie — csrftoken alone is not logged-in
     const hasSession = await page.evaluate(() => document.cookie.includes("sessionid="))
     if (hasSession) return true
 
@@ -283,35 +316,30 @@ async function checkLoggedIn(page: any): Promise<boolean> {
     const loginForm = await page.$('input[name="username"]')
     if (loginForm) return false
 
-    const hasCsrf = await page.evaluate(() => document.cookie.includes("csrftoken="))
-    return hasCsrf
+    return false
   } catch {
     return false
   }
 }
 
-// ── Helper: Wait for login ──
-async function waitForLogin(page: any, timeoutMs: number): Promise<boolean> {
+async function waitForLogin(page: any, timeoutMs: number, isCancelled: () => boolean): Promise<boolean> {
   const start = Date.now()
   while (Date.now() - start < timeoutMs) {
+    if (isCancelled()) return false
     if (await checkLoggedIn(page)) return true
     await new Promise((r) => setTimeout(r, 2000))
   }
   return false
 }
 
-// ── Helper: Fill credentials ──
 async function fillCredentials(page: any, username: string, password: string) {
   try {
-    // Try going directly to login page
     await page.goto("https://www.instagram.com/accounts/login/", { waitUntil: "domcontentloaded", timeout: 20000 }).catch(() => {})
     await new Promise((r) => setTimeout(r, 3000))
 
-    // Wait for inputs
     await page.waitForSelector('input[name="username"]', { timeout: 10000 }).catch(() => {})
     await new Promise((r) => setTimeout(r, 500))
 
-    // Clear and fill username
     const userInput = await page.$('input[name="username"]')
     if (userInput) {
       await userInput.click()
@@ -321,7 +349,6 @@ async function fillCredentials(page: any, username: string, password: string) {
 
     await new Promise((r) => setTimeout(r, 300))
 
-    // Clear and fill password
     const passInput = await page.$('input[name="password"]')
     if (passInput) {
       await passInput.click()
@@ -331,13 +358,11 @@ async function fillCredentials(page: any, username: string, password: string) {
 
     await new Promise((r) => setTimeout(r, 500))
 
-    // Click login button
     const loginBtn = await page.$('button[type="submit"]')
     if (loginBtn) {
       await loginBtn.click()
     }
   } catch (e: any) {
-    // If anything fails, the browser is open for the user to handle manually
     console.error("Fill credentials error:", e.message)
   }
 }

@@ -1,17 +1,18 @@
 "use client";
 
-import { ChevronRight, LayoutDashboard, Users, SlidersHorizontal, Upload, LogIn, UserMinus, ShieldCheck, Settings, HeartPulse } from "lucide-react";
+import { LayoutDashboard, Users, SlidersHorizontal, Upload, LogIn, UserMinus, ShieldCheck, Settings, HeartPulse, Eraser } from "lucide-react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 
 const NAV = [
+  { href: "/cleanup", label: "Cleanup", icon: Eraser },
   { href: "/", label: "Dashboard", icon: LayoutDashboard },
-  { href: "/import", label: "Import", icon: Upload },
   { href: "/connect", label: "Connect", icon: LogIn },
+  { href: "/import", label: "Import", icon: Upload },
   { href: "/review", label: "Review", icon: Users },
+  { href: "/unfollow", label: "Unfollow", icon: UserMinus },
   { href: "/whitelist", label: "Whitelist", icon: ShieldCheck },
   { href: "/rules", label: "Rules", icon: SlidersHorizontal },
-  { href: "/unfollow", label: "Unfollow", icon: UserMinus },
   { href: "/cross-check", label: "Cross-Check", icon: HeartPulse },
   { href: "/settings", label: "Settings", icon: Settings },
 ];

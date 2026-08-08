@@ -2,7 +2,7 @@
  *
  * This generates a JS snippet the user pastes into Instagram's DevTools
  * console. The script runs INSIDE their browser (where they're already
- * logged in) and uses Instagram's internal API to fetch followers/following.
+ * logged in) and uses Instagram's internal API to fetch followers.
  *
  * Usage:
  *   1. Go to instagram.com in Chrome/Firefox
@@ -104,22 +104,17 @@ export function generateScraperScript(): string {
     return items;
   }
 
-  // Step 2: Fetch followers
+  // Step 2: Fetch followers only
   console.log("\\n📡 Fetching followers...");
   const followers = await fetchList("followers");
   console.log("✅ " + followers.length + " followers");
 
-  // Step 3: Fetch following
-  console.log("📡 Fetching following...");
-  const following = await fetchList("following");
-  console.log("✅ " + following.length + " following");
-
-  // Step 4: Package and copy
+  // Step 3: Package and copy
   const result = {
     followers,
-    following,
+    following: [],
     followersCount: followers.length,
-    followingCount: following.length,
+    followingCount: 0,
     fetchedAt: new Date().toISOString()
   };
   const json = JSON.stringify(result);
@@ -132,7 +127,7 @@ export function generateScraperScript(): string {
     console.log(json);
   }
 
-  console.log("\\n🎉 Done! Followers:", followers.length, "Following:", following.length);
+  console.log("\\n🎉 Done! Followers:", followers.length);
   console.log("Now paste the data into the Insta Follower Review app.");
   console.log("\\n(Data size: ~" + Math.round(json.length / 1024) + " KB)");
 })();`;

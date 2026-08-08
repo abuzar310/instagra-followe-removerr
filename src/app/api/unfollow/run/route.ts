@@ -4,6 +4,7 @@ import { writeFileSync, unlinkSync, existsSync } from "fs"
 import { join } from "path"
 import { randomUUID } from "crypto"
 import { getScriptPath } from "@/lib/utils"
+import { killProcessTree } from "@/lib/process-kill"
 
 // ── In-memory process tracker (single-user dev mode) ──
 const runningProcesses = new Map<string, {
@@ -26,13 +27,32 @@ export function getRunningProcess(): ProcessInfo | null {
   return latest
 }
 
+export function clearRunningProcesses() {
+  for (const [id, proc] of runningProcesses) {
+    killProcessTree(proc.process)
+    try { if (existsSync(proc.filePath)) unlinkSync(proc.filePath) } catch {}
+    runningProcesses.delete(id)
+  }
+}
+
 /* ── POST /api/unfollow/run ──
- * Accepts: { accounts, furious?, startFrom?: "first" | { type: "username", value: string } | { type: "number", value: number } }
- * Returns: SSE stream of unfollow progress
+ * Accepts: {
+ *   accounts,
+ *   furious?,
+ *   startFrom?: "first" | "resume" | { type: "username", value } | { type: "number", value },
+ *   skipAlreadyUnfollowed?,
+ *   wipeProgress?: boolean  // only when startFrom === "first"
+ * }
  */
 export async function POST(req: NextRequest) {
   const body = await req.json()
-  const { accounts, furious = false, startFrom, skipAlreadyUnfollowed = false } = body
+  const {
+    accounts,
+    furious = false,
+    startFrom = "resume",
+    skipAlreadyUnfollowed = false,
+    wipeProgress = false,
+  } = body
 
   if (!Array.isArray(accounts) || accounts.length === 0) {
     return new Response(JSON.stringify({ error: "No accounts provided" }), {
@@ -41,13 +61,8 @@ export async function POST(req: NextRequest) {
     })
   }
 
-  // Kill any existing process
-  for (const [id, proc] of runningProcesses) {
-    try {
-      proc.process.kill("SIGTERM")
-    } catch {}
-    runningProcesses.delete(id)
-  }
+  // Kill any existing process + clean their temps
+  clearRunningProcesses()
 
   // Write temp JSON file
   const tmpId = randomUUID().slice(0, 8)
@@ -61,26 +76,30 @@ export async function POST(req: NextRequest) {
   }))
   writeFileSync(tmpFile, JSON.stringify(data, null, 2))
 
-  // Spawn the unfollow script
-  const args = [getScriptPath("unfollow-brave.mjs"), tmpFile]
+  // Spawn the unfollow script — always non-interactive for Auto-Run
+  const args = [getScriptPath("unfollow-brave.mjs"), tmpFile, "--non-interactive"]
   if (furious) args.push("-f")
   if (skipAlreadyUnfollowed) args.push("--skip-not-following")
 
-  // Handle start-from options
+  const progressFile = getScriptPath(".brave-unfollow-progress.json")
+
   if (startFrom?.type === "username" && startFrom.value) {
     args.push("-u", startFrom.value)
   } else if (startFrom?.type === "number" && startFrom.value > 0) {
     args.push("-n", String(startFrom.value))
-  } else {
-    // Start from first account — delete stale progress file
-    const progressFile = getScriptPath(".brave-unfollow-progress.json")
+  } else if (startFrom === "first" && wipeProgress) {
+    // Explicit fresh start — delete progress
     try { if (existsSync(progressFile)) unlinkSync(progressFile) } catch {}
+  } else {
+    // Default: resume if progress exists
+    if (existsSync(progressFile)) {
+      args.push("--resume")
+    }
   }
 
-  // Spawn WITHOUT shell to avoid spaces-in-path issues (e.g. "New folder")
   const child = spawn("node", args, {
     cwd: process.cwd(),
-    stdio: ["pipe", "pipe", "pipe"],
+    stdio: ["ignore", "pipe", "pipe"],
   })
 
   const processId = randomUUID()
@@ -90,7 +109,6 @@ export async function POST(req: NextRequest) {
     startTime: Date.now(),
   })
 
-  // ── SSE setup ──
   const encoder = new TextEncoder()
   const stream = new ReadableStream({
     start(controller) {
@@ -104,37 +122,41 @@ export async function POST(req: NextRequest) {
       const onData = (chunk: Buffer) => {
         outputBuffer += chunk.toString()
         const lines = outputBuffer.split("\n")
-        outputBuffer = lines.pop() || "" // keep incomplete line in buffer
+        outputBuffer = lines.pop() || ""
 
         for (const line of lines) {
-          if (line.trim()) {
-            // Parse progress info from log lines
-            const stats: Record<string, any> = {}
-            const removedMatch = line.match(/✅.*removed/)
-            const skippedMatch = line.match(/⏭.*skipped/)
-            const errorMatch = line.match(/❌.*error/)
-            const progressMatch = line.match(/\((\d+)\/(\d+)\)/)
+          if (!line.trim()) continue
 
-            if (removedMatch) stats.lastAction = "removed"
-            else if (skippedMatch) stats.lastAction = "skipped"
-            else if (errorMatch) stats.lastAction = "error"
-
-            if (progressMatch) {
-              stats.current = parseInt(progressMatch[1])
-              stats.total = parseInt(progressMatch[2])
-            }
-
-            // Detect block
-            if (line.includes("BLOCKED") || line.includes("rate-limited") || line.includes("STOPPED AUTOMATICALLY")) {
-              stats.blocked = true
-            }
-
-            // Detect session info
-            const sessionMatch = line.match(/SESSION #(\d+)/)
-            if (sessionMatch) stats.session = parseInt(sessionMatch[1])
-
-            send("log", { text: line, ...stats })
+          // Structured progress line from script
+          if (line.startsWith("PROGRESS ")) {
+            try {
+              const stats = JSON.parse(line.slice(9))
+              send("progress", stats)
+              send("log", { text: line, ...stats, lastAction: undefined })
+              continue
+            } catch {}
           }
+
+          const stats: Record<string, any> = {}
+          if (line.includes("✅") && line.includes("removed")) stats.lastAction = "removed"
+          else if (line.includes("↪️")) stats.lastAction = "skipped"
+          else if (line.includes("⏭") && line.includes("skipped")) stats.lastAction = "skipped"
+          else if (line.includes("❌") && !line.includes("Fatal")) stats.lastAction = "error"
+
+          const bracketProgress = line.match(/\[(\d+)\/(\d+)\]/)
+          if (bracketProgress) {
+            stats.current = parseInt(bracketProgress[1])
+            stats.total = parseInt(bracketProgress[2])
+          }
+
+          if (line.includes("BLOCKED") || line.includes("rate-limited") || line.includes("STOPPED AUTOMATICALLY")) {
+            stats.blocked = true
+          }
+
+          const sessionMatch = line.match(/SESSION #(\d+)/)
+          if (sessionMatch) stats.session = parseInt(sessionMatch[1])
+
+          send("log", { text: line, ...stats })
         }
       }
 
@@ -142,7 +164,6 @@ export async function POST(req: NextRequest) {
       child.stderr?.on("data", onData)
 
       child.on("close", (code) => {
-        // Clean up temp file
         try { if (existsSync(tmpFile)) unlinkSync(tmpFile) } catch {}
         runningProcesses.delete(processId)
 
@@ -154,14 +175,14 @@ export async function POST(req: NextRequest) {
       })
 
       child.on("error", (err) => {
+        try { if (existsSync(tmpFile)) unlinkSync(tmpFile) } catch {}
+        runningProcesses.delete(processId)
         send("error", { message: err.message })
         try { controller.close() } catch {}
       })
 
-      // On client disconnect: DON'T kill the script — it saves its own progress.
-      // Just close the SSE stream. Script continues independently.
+      // Client disconnect: keep script running (progress file). Stop via /api/unfollow/stop.
       req.signal.addEventListener("abort", () => {
-        // NOT killing child process — it continues running and saving progress
         try { controller.close() } catch {}
       })
     },

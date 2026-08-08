@@ -1,34 +1,49 @@
 import { NextRequest } from "next/server"
 import { spawn } from "child_process"
 import { getScriptPath } from "@/lib/utils"
-import { existsSync, readFileSync, unlinkSync, writeFileSync } from "fs"
+import { killProcessTree } from "@/lib/process-kill"
+import {
+  tryAcquireBrowserLock,
+  updateBrowserLockCancel,
+  releaseBrowserLock,
+} from "@/lib/browser-lock"
+import { readFileSync, unlinkSync } from "fs"
 import { join } from "path"
-import { randomUUID } from "crypto"
 
 export const dynamic = "force-dynamic"
 
 let runningProcess: { process: ReturnType<typeof spawn>; startTime: number } | null = null
+
+function killCollectProcess() {
+  if (!runningProcess) return
+  killProcessTree(runningProcess.process)
+  runningProcess = null
+}
 
 /* ── POST /api/instagram/collect ──
  * Spawns the Smart Collect script (alphabetical search in followers dialog).
  * Returns: SSE stream with log, progress, and done events.
  */
 export async function POST(_req: NextRequest) {
-  // Kill any existing collect process
-  if (runningProcess) {
-    try { runningProcess.process.kill("SIGTERM") } catch {}
-    runningProcess = null
+  const lock = tryAcquireBrowserLock("collect", () => killCollectProcess())
+  if (!lock.ok) {
+    return new Response(
+      JSON.stringify({ error: `Browser busy with ${lock.owner}. Stop that job first or wait.` }),
+      { status: 409, headers: { "content-type": "application/json" } },
+    )
   }
 
-  // Spawn the collect script
+  // Kill any leftover collect process from a prior crash
+  killCollectProcess()
+
   const child = spawn("node", [getScriptPath("collect-followers.mjs")], {
     cwd: process.cwd(),
     stdio: ["pipe", "pipe", "pipe"],
   })
 
   runningProcess = { process: child, startTime: Date.now() }
+  updateBrowserLockCancel("collect", () => killCollectProcess())
 
-  // ── SSE setup ──
   const encoder = new TextEncoder()
   const stream = new ReadableStream({
     start(controller) {
@@ -38,7 +53,6 @@ export async function POST(_req: NextRequest) {
         } catch {}
       }
 
-      // Collect stdout and parse SSE events
       let buffer = ""
       child.stdout?.on("data", (chunk: Buffer) => {
         buffer += chunk.toString()
@@ -59,15 +73,17 @@ export async function POST(_req: NextRequest) {
             try {
               const parsed = JSON.parse(eventData)
 
-              // If done event — read the collected data from the temp file
               if (eventType === "done" && parsed.file) {
                 const scriptsDir = join(process.cwd(), "scripts")
                 const filePath = join(scriptsDir, parsed.file)
                 try {
                   const saved = readFileSync(filePath, "utf-8")
                   const followers = JSON.parse(saved)
-                  send("done", { followers, count: followers.length })
-                  // Clean up temp file
+                  send("done", {
+                    followers,
+                    count: followers.length,
+                    truncated: !!parsed.truncated,
+                  })
                   try { unlinkSync(filePath) } catch {}
                 } catch (e) {
                   send("error", { message: `Failed to read collected data: ${e}` })
@@ -80,7 +96,6 @@ export async function POST(_req: NextRequest) {
         }
       })
 
-      // Forward stderr as logs
       child.stderr?.on("data", (chunk: Buffer) => {
         const text = chunk.toString().trim()
         if (text) send("log", { text })
@@ -88,7 +103,8 @@ export async function POST(_req: NextRequest) {
 
       child.on("close", (code) => {
         runningProcess = null
-        if (code !== 0) {
+        releaseBrowserLock("collect")
+        if (code !== 0 && code !== null) {
           send("error", { message: `Script exited with code ${code}` })
         }
         try { controller.close() } catch {}
@@ -96,12 +112,15 @@ export async function POST(_req: NextRequest) {
 
       child.on("error", (err) => {
         runningProcess = null
+        releaseBrowserLock("collect")
         send("error", { message: err.message })
         try { controller.close() } catch {}
       })
 
-      // Client disconnect — don't kill script, it's saving progress
+      // Client disconnect / Stop — kill the process tree so Brave/Chrome unlocks
       _req.signal.addEventListener("abort", () => {
+        killCollectProcess()
+        releaseBrowserLock("collect")
         try { controller.close() } catch {}
       })
     },

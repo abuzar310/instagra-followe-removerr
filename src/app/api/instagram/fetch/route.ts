@@ -1,18 +1,17 @@
 import { NextRequest } from "next/server"
 
 /* ── POST /api/instagram/fetch ──
- * Uses Instagram session cookies to fetch followers & following via Instagram's
+ * Uses Instagram session cookies to fetch followers via Instagram's
  * internal API. Paginates automatically with delays to avoid rate limits.
+ * Does not fetch following.
  *
  * Body: { cookies: { sessionid, csrftoken, ds_user_id } }
  * Returns: SSE stream
- *   event: log       { text: string }
- *   event: progress  { phase: "followers"|"following", count: number, total?: number }
- *   event: done      { followers: any[], following: any[], followersCount: number, followingCount: number }
- *   event: error     { message: string }
  */
 
 const APP_ID = "936619743392459"
+const MAX_PAGES = 50
+const PAGE_SIZE = 200
 
 function send(controller: ReadableStreamDefaultController, type: string, data: any) {
   try {
@@ -21,8 +20,7 @@ function send(controller: ReadableStreamDefaultController, type: string, data: a
   } catch {}
 }
 
-// ── Instagram API fetch with retry ──
-async function igFetch(url: string, cookies: any, retries = 5): Promise<any> {
+async function igFetch(url: string, cookies: any, signal?: AbortSignal, retries = 5): Promise<any> {
   const cookieStr = [
     `sessionid=${cookies.sessionid}`,
     `csrftoken=${cookies.csrftoken}`,
@@ -30,6 +28,7 @@ async function igFetch(url: string, cookies: any, retries = 5): Promise<any> {
   ].join("; ")
 
   for (let attempt = 0; attempt <= retries; attempt++) {
+    if (signal?.aborted) return null
     try {
       const res = await fetch(url, {
         headers: {
@@ -43,11 +42,11 @@ async function igFetch(url: string, cookies: any, retries = 5): Promise<any> {
           Referer: "https://www.instagram.com/",
           Cookie: cookieStr,
         },
+        signal,
       })
 
       const text = await res.text()
 
-      // If HTML returned, cookies might be expired
       if (text.trim().startsWith("<")) {
         if (attempt < retries) {
           await new Promise((r) => setTimeout(r, 5000))
@@ -68,7 +67,8 @@ async function igFetch(url: string, cookies: any, retries = 5): Promise<any> {
       }
 
       return data
-    } catch (err) {
+    } catch (err: any) {
+      if (err?.name === "AbortError" || signal?.aborted) return null
       if (attempt >= retries) return null
       await new Promise((r) => setTimeout(r, 5000 * (attempt + 1)))
     }
@@ -76,19 +76,30 @@ async function igFetch(url: string, cookies: any, retries = 5): Promise<any> {
   return null
 }
 
-// ── Paginate one endpoint ──
-async function fetchList(cookies: any, userId: string, kind: "followers" | "following", controller: ReadableStreamDefaultController): Promise<any[]> {
+async function fetchList(
+  cookies: any,
+  userId: string,
+  kind: "followers" | "following",
+  controller: ReadableStreamDefaultController,
+  signal: AbortSignal,
+): Promise<{ items: any[]; truncated: boolean; stoppedEarly: boolean }> {
   const items: any[] = []
   let nextMaxId: string | null = null
-  const MAX_PAGES = 50
-  const PAGE_SIZE = 200
+  let truncated = false
+  let stoppedEarly = false
 
   for (let i = 0; i < MAX_PAGES; i++) {
+    if (signal.aborted) break
+
     let url = `https://i.instagram.com/api/v1/friendships/${userId}/${kind}/?count=${PAGE_SIZE}`
     if (nextMaxId) url += `&max_id=${encodeURIComponent(nextMaxId)}`
 
-    const data = await igFetch(url, cookies)
-    if (!data) break
+    const data = await igFetch(url, cookies, signal)
+    if (!data) {
+      if (!signal.aborted && items.length === 0) stoppedEarly = true
+      else if (!signal.aborted && nextMaxId) stoppedEarly = true
+      break
+    }
 
     const users = data.users || []
     items.push(...users)
@@ -99,12 +110,16 @@ async function fetchList(cookies: any, userId: string, kind: "followers" | "foll
     nextMaxId = data.next_max_id || null
     if (!nextMaxId) break
 
-    // Delay between pages: 3-10 seconds
+    if (i === MAX_PAGES - 1) {
+      truncated = true
+      break
+    }
+
     const delay = 3000 + Math.random() * 7000
     await new Promise((r) => setTimeout(r, delay))
   }
 
-  return items
+  return { items, truncated, stoppedEarly }
 }
 
 export async function POST(req: NextRequest) {
@@ -121,11 +136,15 @@ export async function POST(req: NextRequest) {
   const stream = new ReadableStream({
     start: async (controller) => {
       try {
-        // ── 1. Get user info ──
+        if (req.signal.aborted) {
+          try { controller.close() } catch {}
+          return
+        }
+
         send(controller, "log", { text: "🔍 Getting user info..." })
 
         const infoUrl = "https://www.instagram.com/api/v1/users/web_profile_info/"
-        const infoData = await igFetch(infoUrl, cookies)
+        const infoData = await igFetch(infoUrl, cookies, req.signal)
         let userId = cookies.ds_user_id || ""
         let myUsername = ""
 
@@ -143,22 +162,42 @@ export async function POST(req: NextRequest) {
           return
         }
 
-        // ── 2. Fetch followers ──
+        if (req.signal.aborted) {
+          try { controller.close() } catch {}
+          return
+        }
+
         send(controller, "log", { text: "📡 Fetching followers..." })
-        const followers = await fetchList(cookies, userId, "followers", controller)
-        send(controller, "log", { text: `✅ ${followers.length} followers fetched` })
+        const followersResult = await fetchList(cookies, userId, "followers", controller, req.signal)
+        if (req.signal.aborted) {
+          try { controller.close() } catch {}
+          return
+        }
 
-        // ── 3. Fetch following ──
-        send(controller, "log", { text: "📡 Fetching following..." })
-        const following = await fetchList(cookies, userId, "following", controller)
-        send(controller, "log", { text: `✅ ${following.length} following fetched` })
+        if (followersResult.truncated) {
+          send(controller, "log", {
+            text: `⚠️ Followers truncated at ${followersResult.items.length} (hit ${MAX_PAGES}-page cap). Use Smart Collect for larger lists.`,
+          })
+        }
+        if (followersResult.stoppedEarly && followersResult.items.length === 0) {
+          send(controller, "error", { message: "Could not fetch followers — session may be expired or rate-limited." })
+          try { controller.close() } catch {}
+          return
+        }
+        if (followersResult.stoppedEarly) {
+          send(controller, "log", {
+            text: `⚠️ Followers fetch stopped early at ${followersResult.items.length} (possible rate limit).`,
+          })
+        }
+        send(controller, "log", { text: `✅ ${followersResult.items.length} followers fetched` })
 
-        // ── 4. Done ──
         send(controller, "done", {
-          followers,
-          following,
-          followersCount: followers.length,
-          followingCount: following.length,
+          followers: followersResult.items,
+          following: [],
+          followersCount: followersResult.items.length,
+          followingCount: 0,
+          truncated: followersResult.truncated,
+          stoppedEarly: followersResult.stoppedEarly,
           username: myUsername,
           userId,
           fetchedAt: new Date().toISOString(),
@@ -166,7 +205,9 @@ export async function POST(req: NextRequest) {
 
         try { controller.close() } catch {}
       } catch (err: any) {
-        send(controller, "error", { message: err.message || "Unknown error" })
+        if (!req.signal.aborted) {
+          send(controller, "error", { message: err.message || "Unknown error" })
+        }
         try { controller.close() } catch {}
       }
     },

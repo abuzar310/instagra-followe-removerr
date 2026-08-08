@@ -58,8 +58,11 @@ export default function DashboardPage() {
         <div className="flex gap-2">
           {!isEmpty && (
             <>
-              <Link href="/review" className="btn btn-primary text-sm">
-                Review Queue
+              <Link href="/cleanup" className="btn btn-primary text-sm">
+                Cleanup
+              </Link>
+              <Link href="/review" className="btn btn-ghost text-sm">
+                Review
               </Link>
               <button
                 onClick={() => {

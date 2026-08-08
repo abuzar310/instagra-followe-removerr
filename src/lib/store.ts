@@ -63,6 +63,67 @@ export function deleteFollowers(ids: string[]): Follower[] {
   return list;
 }
 
+const CLEANUP_UNDO_KEY = "ifr_cleanup_undo_ids";
+
+/** Count accounts at or above a suspicion threshold (excludes whitelist + already kept). */
+export function countAboveScore(threshold: number): number {
+  const wlIds = new Set(getWhitelist().map((w) => w.id));
+  const wlUsernames = new Set(getWhitelist().map((w) => w.username.toLowerCase()));
+  return getFollowers().filter((f) => {
+    if (f.suspicion_score < threshold) return false;
+    if (f.approved === false) return false; // already kept
+    if (wlIds.has(f.id) || wlUsernames.has(f.username.toLowerCase())) return false;
+    return true;
+  }).length;
+}
+
+/**
+ * Bulk-approve everyone with suspicion_score >= threshold for unfollow.
+ * Skips whitelisted and already-kept accounts. Returns newly approved IDs for undo.
+ */
+export function approveAboveScore(threshold: number): { count: number; ids: string[] } {
+  const wlIds = new Set(getWhitelist().map((w) => w.id));
+  const wlUsernames = new Set(getWhitelist().map((w) => w.username.toLowerCase()));
+  const list = getFollowers();
+  const ids: string[] = [];
+
+  const updated = list.map((f) => {
+    if (f.suspicion_score < threshold) return f;
+    if (f.approved === true) return f; // already approved — don't include in undo batch
+    if (f.approved === false) return f;
+    if (wlIds.has(f.id) || wlUsernames.has(f.username.toLowerCase())) return f;
+    ids.push(f.id);
+    return { ...f, reviewed: true, approved: true as const };
+  });
+
+  write(STORAGE_KEY, updated);
+  write(CLEANUP_UNDO_KEY, ids);
+  // Ensure they're not on the whitelist
+  if (ids.length > 0) removeFromWhitelist(ids);
+  return { count: ids.length, ids };
+}
+
+/** Revert a previous bulk approve (set those IDs back to unreviewed). */
+export function revertApprovals(ids: string[]): number {
+  if (ids.length === 0) return 0;
+  const idSet = new Set(ids);
+  const list = getFollowers();
+  let reverted = 0;
+  const updated = list.map((f) => {
+    if (!idSet.has(f.id)) return f;
+    if (f.approved !== true) return f;
+    reverted++;
+    return { ...f, reviewed: false, approved: null };
+  });
+  write(STORAGE_KEY, updated);
+  localStorage.removeItem(CLEANUP_UNDO_KEY);
+  return reverted;
+}
+
+export function getLastCleanupUndoIds(): string[] {
+  return read<string[]>(CLEANUP_UNDO_KEY, []);
+}
+
 // ── Scoring ──
 function evaluateRule(f: Follower, rule: Rule): boolean {
   const getVal = (): number | string | boolean => {
@@ -131,7 +192,7 @@ export function scoreAll(rules?: Rule[]): Follower[] {
 }
 
 // ── Import ──
-export function importFollowers(raw: Record<string, any>[], filename: string): { count: number; batchId: string; skippedWhitelisted: number } {
+export function importFollowers(raw: Record<string, any>[], filename: string): { count: number; batchId: string; skippedWhitelisted: number; deduped: number } {
   // Drop whitelisted accounts (match by IG pk/id or username) before anything else
   const whitelist = getWhitelist();
   const wlIds = new Set(whitelist.map((w) => w.id));
@@ -144,19 +205,43 @@ export function importFollowers(raw: Record<string, any>[], filename: string): {
   });
   const skippedWhitelisted = beforeCount - raw.length;
 
+  const existing = getFollowers();
+  const existingUsernames = new Set(existing.map((f) => f.username.toLowerCase()));
+  const existingIds = new Set(existing.map((f) => f.id));
+
+  // Dedupe within the incoming batch + against existing store
+  const seenInBatch = new Set<string>();
+  let deduped = 0;
+  const uniqueRaw: Record<string, any>[] = [];
+  for (const r of raw) {
+    const username = String(r.username || r.user || r.handle || "").toLowerCase();
+    const pk = String(r.pk ?? r.id ?? "");
+    const key = username || pk;
+    if (!key) continue;
+    if (seenInBatch.has(key) || (username && existingUsernames.has(username)) || (pk && existingIds.has(pk))) {
+      deduped++;
+      continue;
+    }
+    seenInBatch.add(key);
+    if (username) existingUsernames.add(username);
+    if (pk) existingIds.add(pk);
+    uniqueRaw.push(r);
+  }
+
   const batchId = uuid();
-  const batch: ImportBatch = { id: batchId, filename, count: raw.length, created_at: new Date().toISOString() };
+  const batch: ImportBatch = { id: batchId, filename, count: uniqueRaw.length, created_at: new Date().toISOString() };
   const batches = read<ImportBatch[]>(BATCHES_KEY, []);
   batches.unshift(batch);
   write(BATCHES_KEY, batches);
 
-  const existing = getFollowers();
   const rules = getRules();
   const now = new Date().toISOString();
 
-  const mapped: Follower[] = raw.map((r) => {
+  const mapped: Follower[] = uniqueRaw.map((r) => {
+    const igPk = String(r.pk ?? r.id ?? "");
     const f: Follower = {
-      id: uuid(),
+      // Prefer Instagram pk when available so whitelist/queue can match later
+      id: igPk || uuid(),
       username: r.username || r.user || r.handle || `user_${Math.random().toString(36).slice(2, 6)}`,
       full_name: r.full_name || r.name || r.fullName || "",
       biography: r.biography || r.bio || r.about || "",
@@ -190,7 +275,7 @@ export function importFollowers(raw: Record<string, any>[], filename: string): {
   });
 
   write(STORAGE_KEY, [...mapped, ...existing]);
-  return { count: mapped.length, batchId, skippedWhitelisted };
+  return { count: mapped.length, batchId, skippedWhitelisted, deduped };
 }
 
 export function clearAll() {
