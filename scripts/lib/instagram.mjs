@@ -289,9 +289,24 @@ export class Instagram {
       }
       return null;
     };
-    const button = (await profileLink.evaluateHandle(findButton, username)).asElement();
-    if (!button) throw new IgError("unsupported", `Could not find a Remove button that belongs only to @${username}.`);
-    await button.click({ timeout: 8000 });
+    // The list redraws often. If that happens before the click lands, nothing was
+    // clicked, so find this person's button again in the new list.
+    let button = null;
+    for (const deadline = Date.now() + 12_000; ; await this.page.waitForTimeout(150)) {
+      try {
+        button = (await profileLink.evaluateHandle(findButton, username, { timeout: 5000 })).asElement();
+        if (button) {
+          await button.click({ timeout: 5000 });
+          break;
+        }
+      } catch (err) {
+        if (!/not attached|detached/i.test(err.message) || Date.now() > deadline) throw err;
+        continue;
+      }
+      if (Date.now() > deadline) {
+        throw new IgError("unsupported", `Could not find a Remove button that belongs only to @${username}.`);
+      }
+    }
 
     const confirm = this.page
       .locator('div[role="dialog"]')

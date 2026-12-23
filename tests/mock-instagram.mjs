@@ -33,6 +33,8 @@ export async function startMock(options = {}) {
     blockAfterRemovals: null,
     searchGoesQuietAfter: null, // empty results with no error, after N searches
     confirmPopup: true,
+    redraws: 0, // rebuild the Followers window this many times after each search, 40 ms apart
+    reusesRows: false, // the clicked row turns into someone else before the popup opens
     autoLogin: true,
     challenges: 0, // ask "confirm it's you" this many times before letting requests through
     expired: false, // the saved login no longer works until the person logs in again
@@ -157,6 +159,13 @@ function profilePage(state) {
     async function draw(q) {
       const { users } = await api(q);
       await new Promise(r => setTimeout(r, 250));
+      show(users);
+      for (let i = 0; i < ${state.redraws}; i++) {
+        await new Promise(r => setTimeout(r, 40));
+        if (document.getElementById("rows")) show(users);
+      }
+    }
+    function show(users) {
       const rows = document.getElementById("rows");
       rows.innerHTML = "";
       for (const u of users) {
@@ -167,6 +176,7 @@ function profilePage(state) {
       }
     }
     function confirmRemove(u, row) {
+      if (${state.reusesRows}) row.querySelectorAll("a").forEach(a => a.setAttribute("href", "/someone_else/"));
       const pop = document.createElement("div");
       pop.setAttribute("role", "dialog");
       pop.innerHTML = "<p>Remove follower?</p><button>Remove</button><button>Cancel</button>";

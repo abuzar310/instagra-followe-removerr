@@ -119,6 +119,25 @@ describe("scripts", { concurrency: 4 }, () => {
     });
   });
 
+  test("remove: copes when Instagram keeps redrawing the Followers window", () => {
+    const followers = makePeople(30);
+    return scenario({ followers, removeRequest: "missing", redraws: 20 }, async ({ mock, run }) => {
+      const r = await run("unfollow-brave.mjs", [], { accounts: names([followers[0], followers[2], followers[8]]) });
+      assert.equal(r.done?.removed, 3, r.logs + r.stderr);
+      assert.deepEqual(removedNames(mock), ["person1", "person3", "person9"]);
+    });
+  });
+
+  test("remove: backs out if the clicked row turns into someone else", () => {
+    const followers = makePeople(6);
+    return scenario({ followers, removeRequest: "missing", reusesRows: true }, async ({ mock, run }) => {
+      const r = await run("unfollow-brave.mjs", [], { accounts: names([followers[1]]) });
+      assert.equal(r.done?.failed, 1, r.logs + r.stderr);
+      assert.match(r.logs, /backed out/);
+      assert.equal(mock.state.followers.length, 6);
+    });
+  });
+
   test("remove: does not believe an 'ok' that changed nothing", () => {
     const followers = makePeople(6);
     return scenario({ followers, removeRequest: "lies" }, async ({ mock, run }) => {
