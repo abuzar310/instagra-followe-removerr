@@ -4,7 +4,9 @@ import { Check, Copy, Download, Rocket, Terminal, UserMinus } from "lucide-react
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { Suspense, useEffect, useMemo, useState } from "react";
+import { DailyCard, runDaily, useDaily } from "@/components/Daily";
 import JobPanel, { ErrorNote } from "@/components/JobPanel";
+import OfficialTip from "@/components/OfficialTip";
 import { EmptyState, Loading, PageHeader, Stat } from "@/components/ui";
 import { useData } from "@/hooks/useData";
 import { startJob, useJob } from "@/hooks/useJob";
@@ -32,6 +34,7 @@ interface Status { today: number; cooldownUntil: string | null }
 function Content() {
   const { followers, loading } = useData();
   const job = useJob();
+  const daily = useDaily();
   const [status, setStatus] = useState<Status>({ today: 0, cooldownUntil: null });
 
   // Refresh when a run ends, and pick up removals made from the terminal.
@@ -81,7 +84,9 @@ function Content() {
       </div>
 
       <JobPanel kinds={["remove"]} />
-      {!removing && targets.length > 0 && <StartCard targets={targets} status={status} busy={job.status === "running"} />}
+      {daily && targets.length > 0 && <DailyCard plan={daily} left={targets.length} />}
+      {!daily && !removing && targets.length > PACES.safe.perDay && <OfficialTip />}
+      {!daily && !removing && targets.length > 0 && <StartCard targets={targets} status={status} busy={job.status === "running"} />}
 
       {failed.length > 0 && !removing && (
         <PeopleList title={`${failed.length} couldn't be removed`} note="They are tried again on the next run." people={failed} detail={(f) => f.removal?.error ?? ""} />
@@ -100,6 +105,7 @@ function StartCard({ targets, status, busy }: { targets: Follower[]; status: Sta
   const [pace, setPace] = useState<Pace>("safe");
   const [perDay, setPerDay] = useState("");
   const [limit, setLimit] = useState("");
+  const [everyDay, setEveryDay] = useState(false);
   const [confirming, setConfirming] = useState(asked);
   const [error, setError] = useState<string | null>(null);
 
@@ -110,8 +116,13 @@ function StartCard({ targets, status, busy }: { targets: Follower[]; status: Sta
   const thisRun = Math.min(targets.length, runLimit, leftToday);
   const minutes = thisRun * (Number.isFinite(perHour) ? 60 / perHour : 0.1);
 
+  const days = Math.ceil((targets.length + status.today) / dailyLimit);
+  const takesDays = targets.length > leftToday && !Number.isFinite(runLimit);
+  const daily = everyDay && takesDays;
+
   const start = async () => {
     setConfirming(false);
+    if (daily) return setError(await runDaily({ pace, perDay: dailyLimit, limited: false }, Boolean(status.cooldownUntil)));
     setError(await startJob("/api/unfollow/run", {
       accounts: targets.map((f) => ({ id: f.id, username: f.username, seen_at: f.seen_at })),
       pace,
@@ -156,11 +167,18 @@ function StartCard({ targets, status, busy }: { targets: Follower[]; status: Sta
         {thisRun > 0 ? (
           <>
             This run: <strong className="text-white">{people(thisRun)}</strong>, {duration(minutes)}.
-            {targets.length > thisRun && !Number.isFinite(runLimit) && ` All ${targets.length.toLocaleString()} take about ${Math.ceil((targets.length + status.today) / dailyLimit)} days: press Start once a day and it continues.`}
+            {takesDays && ` All ${targets.length.toLocaleString()} take about ${days} days.`}
           </>
         ) : `You've reached today's limit (${status.today} removed). Continue tomorrow, or raise the daily number.`}
         {" "}First time? Try it with 3 people and check your account.
       </p>
+
+      {takesDays && (
+        <label className="flex items-start gap-2.5 text-sm text-[#a1a1aa] cursor-pointer">
+          <input type="checkbox" className="mt-0.5 accent-[#6366f1]" checked={everyDay} onChange={(e) => setEveryDay(e.target.checked)} />
+          <span><strong className="text-white font-medium">Continue every day by itself</strong> until everyone chosen is removed. Otherwise, press Start once a day.</span>
+        </label>
+      )}
 
       {status.cooldownUntil && (
         <div className="bg-[rgba(234,179,8,0.08)] border border-[rgba(234,179,8,0.25)] rounded-xl p-4 text-sm text-[#eab308]">
@@ -173,12 +191,12 @@ function StartCard({ targets, status, busy }: { targets: Follower[]; status: Sta
         <div className="rounded-xl border border-[rgba(239,68,68,0.3)] bg-[rgba(239,68,68,0.06)] p-4 space-y-3">
           <p className="text-sm text-white">
             Remove {people(thisRun)}{" "}
-            from your followers? This is permanent: to come back, they would have to follow you again.
+            from your followers{daily ? ` today, then up to ${dailyLimit.toLocaleString()} a day until all ${targets.length.toLocaleString()} are gone` : ""}? This is permanent: to come back, they would have to follow you again.
             Instagram doesn&apos;t notify them.
           </p>
           <div className="flex gap-2 flex-wrap">
             <button className="btn bg-[#dc2626] text-white hover:bg-[#b91c1c]" onClick={start} disabled={busy || thisRun === 0}>
-              Yes, remove {thisRun.toLocaleString()}{status.cooldownUntil ? " anyway" : ""}
+              {daily ? "Yes, start the daily clean-up" : `Yes, remove ${thisRun.toLocaleString()}`}{status.cooldownUntil ? " anyway" : ""}
             </button>
             <button className="btn btn-ghost" onClick={() => setConfirming(false)}>Cancel</button>
           </div>

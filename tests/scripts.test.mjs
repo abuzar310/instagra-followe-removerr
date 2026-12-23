@@ -95,6 +95,30 @@ describe("scripts", { concurrency: 4 }, () => {
       assert.equal(r.done.complete, true);
     }));
 
+  test("collect: after a limit, the next try continues instead of starting over", () => {
+    const followers = makePeople(120);
+    return scenario({ followers, pageSize: 20, listBlocksAfter: 3 }, async ({ mock, run, file }) => {
+      const first = await run("collect-followers.mjs");
+      assert.equal(file("followers.json").followers.length, 60, first.logs);
+      assert.equal(file("followers.json").complete, false);
+
+      mock.state.listBlocksAfter = null;
+      await run("unfollow-brave.mjs", [], { accounts: names([followers[5]]) });
+      assert.deepEqual(removedNames(mock), ["person6"]);
+      mock.state.pagesServed = [];
+      const second = await run("collect-followers.mjs");
+      assert.deepEqual(mock.state.pagesServed.filter((p) => p.startsWith("followers")), ["followers:60", "followers:80", "followers:100"], second.logs);
+      const saved = file("followers.json").followers.map((f) => f.username);
+      assert.equal(saved.includes("person6"), false, "someone removed in between must not come back");
+      assert.ok(saved.length >= 118, `${saved.length} loaded`);
+
+      // A complete list is not continued: the next load is a fresh one.
+      mock.state.pagesServed = [];
+      await run("collect-followers.mjs");
+      assert.equal(mock.state.pagesServed[0], "followers:0");
+    });
+  });
+
   test("remove: removes exactly the chosen people and nobody else", () => {
     // person1 is also the start of person10..person19: search returns them all.
     const followers = makePeople(30);

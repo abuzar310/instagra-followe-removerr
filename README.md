@@ -15,6 +15,12 @@ Runs on your own computer, in your own browser.
 
 > **Before you start:** Instagram's terms don't allow automated tools, and it can limit or suspend accounts that use them. This app works slowly and stops at the first warning, which lowers the risk but doesn't remove it. Only use it on your own account, and start with 3 people.
 
+## First, try Instagram's own button
+
+In the Instagram app, open your profile and tap **Followers**. If you see **Flagged for review**, tap it, look through the list, then tap **Remove all**. That removes everyone Instagram itself thinks is spam at once, with no automation. It's for public accounts, and not everyone has it yet ([Instagram's help page](https://help.instagram.com/1542122179895279)).
+
+Use this app for the fakes it missed.
+
 ## Quick start
 
 You need [Node.js](https://nodejs.org/) 20.9 or newer, and Brave, Chrome or Edge.
@@ -34,7 +40,7 @@ Open **<http://localhost:3000>**. If you have none of those browsers, run `npx p
 
 Press **Load my followers**. A separate browser window opens, and the first time you log in to Instagram there. Your normal browser stays open and untouched. The app never sees your password, and two-factor codes work as usual.
 
-It loads your followers and who you follow, so friends can be protected.
+It loads your followers and who you follow, so friends can be protected. If Instagram stops it part-way, you keep what was loaded. Load again within a day and it continues from there.
 
 Two other ways, if you prefer:
 
@@ -45,6 +51,7 @@ Two other ways, if you prefer:
 
 - **Scan** loads posts, follower counts and bios for the most suspicious people first. Without a scan, people are judged on username, name and photo only.
 - **Pick by score** chooses everyone from a score you set. People you follow, verified accounts and anyone you kept are never picked.
+- **Let Claude check them** asks Claude who looks fake, if you add a key. See [below](#let-claude-check-them-optional).
 - **Review one by one** shows why someone scored high. Press `X` to remove or `K` to keep.
 
 Nothing is removed from Instagram in this step.
@@ -65,6 +72,7 @@ Instagram doesn't publish its limits, so these are cautious guesses. Fast and Fu
 - Each person is looked up by exact username, removed, and then **looked up again** to be sure it worked.
 - Progress is saved after every person. Stop, reload or close the app, then press Start to continue.
 - If Instagram shows a limit, the run stops and the app advises waiting 24 hours.
+- If there are more people than fit in a day, tick **Continue every day by itself**. Keep the app running and open in a browser tab. After a limit from Instagram it waits a day and does half as many. After a second limit in a row it stops.
 - You can't undo a removal. The person would have to follow you again.
 
 ## Scoring
@@ -88,9 +96,21 @@ If you used an older version, you still have its rules. The Scoring rules page o
 
 The score is a hint, not proof. Real people can score high, so look through the list before removing.
 
-### Ask AI (optional)
+### Let Claude check them (optional)
 
-Add an OpenAI-compatible service and key in **AI settings** to get an "Ask AI" button on each profile. When you press it, that person's public details are sent to that service.
+Make a key at [platform.claude.com](https://platform.claude.com/), put it in **AI settings**, and press **Save and test**. It needs API credit, which is separate from a Claude subscription. Then press **Check** on **Pick by score**. You see the reason for each person, and you choose who goes. Claude never removes anyone.
+
+| Model | Rough cost per 1,000 people |
+|---|---|
+| Haiku (default) | $0.08 |
+| Sonnet | $1.60 |
+| Opus | $3.20 |
+
+- Checking doesn't use Instagram, so it can't get you limited. Scan first for better answers: Claude can only judge what has been loaded.
+- People Claude is at least 70% sure are real are left out of Pick by score.
+- The public details of the people you check (username, name, bio, counts) are sent to Anthropic. People you follow, verified accounts and people you kept are not sent in a bulk check.
+- If the chosen model declines to answer, another Claude model may answer instead.
+- Services that work like OpenAI's API can be used too: choose **Another service**.
 
 ## Keyboard shortcuts in Review
 
@@ -130,12 +150,12 @@ Loading and removing need a real browser, so they don't work on a host like Verc
 ## For developers
 
 ```bash
-npm test            # scoring, storage, scripts and extension
+npm test            # scoring, storage, AI check, scripts and extension
 npm run test:app    # the whole app in a browser (stop "npm run dev" first)
 npm run lint
 ```
 
-Tests need Node 22.18 or newer. They run against a small imitation of Instagram in `tests/mock-instagram.mjs`, never the real site. To click through the app without touching your account:
+Tests need Node 22.18 or newer. They run against small imitations of Instagram and Anthropic (`tests/mock-*.mjs`), never the real ones. To click through the app without touching your account:
 
 ```bash
 PORT=4010 node tests/mock-instagram.mjs
@@ -147,6 +167,7 @@ IFR_BASE_URL=http://127.0.0.1:4010 IFR_SPEED=0 IFR_DATA_DIR=/tmp/ifr IFR_PROFILE
 | `src/app` | Pages and API routes |
 | `src/lib/store.ts`, `scoring.ts`, `import-data.ts` | Saved data, scores and file reading |
 | `src/lib/jobs.ts`, `src/hooks/useJob.ts` | Runs one script at a time and shows it live |
+| `src/lib/ai-check.ts`, `src/lib/daily.ts` | The AI check, and when a daily clean-up continues |
 | `scripts/lib` | Everything that talks to Instagram |
 | `scripts/*.mjs` | The same tools for the terminal, see [scripts/README.md](scripts/README.md) |
 | `extension` | Browser extension that does the same inside your own tab |

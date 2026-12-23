@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import { Menu } from "lucide-react";
+import { DailyRunner } from "@/components/Daily";
 import { JobBadge } from "@/components/JobPanel";
 import Sidebar from "@/components/Sidebar";
 import "./globals.css";
@@ -13,6 +14,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
     <html lang="en">
       <body className="bg-[#0a0a0b] text-white/80 antialiased min-h-dvh flex">
         <title>Instagram Follower Remover</title>
+        <DailyRunner />
         {mobileOpen && (
           <div className="fixed inset-0 z-40 bg-black/60 lg:hidden" onClick={() => setMobileOpen(false)} />
         )}

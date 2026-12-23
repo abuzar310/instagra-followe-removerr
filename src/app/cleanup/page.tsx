@@ -3,6 +3,7 @@
 import { Eraser, Rocket, ShieldCheck, SlidersHorizontal, Undo2 } from "lucide-react";
 import Link from "next/link";
 import { useMemo, useState } from "react";
+import AiCard from "@/components/AiCard";
 import Avatar from "@/components/Avatar";
 import ScanCard from "@/components/ScanCard";
 import ScoreChart from "@/components/ScoreChart";
@@ -60,6 +61,7 @@ function Cleanup() {
       </PageHeader>
 
       <ScanCard followers={followers} />
+      <AiCard followers={followers} />
 
       <section className="card p-6 space-y-5">
         <div className="flex items-end justify-between flex-wrap gap-3">

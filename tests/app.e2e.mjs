@@ -5,11 +5,12 @@
 
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { chromium } from "playwright";
+import { GOOD_KEY, startMockAnthropic } from "./mock-anthropic.mjs";
 import { makePeople, startMock } from "./mock-instagram.mjs";
 
 const ROOT = join(import.meta.dirname, "..");
@@ -24,17 +25,18 @@ const friends = makePeople(60, { prefix: "friend" });
 // Looks like a bot, but you follow them: must never be picked.
 friends[0] = { ...friends[0], username: "bffqqq99999", full_name: "", anonymous: true, posts: 0, followers: 2, following: 3000, bio: "" };
 
-let mock, server, browser, page, dir;
+let mock, claude, server, browser, page, dir;
 const problems = [];
 const removed = () => mock.state.log.filter((l) => l.action === "remove").map((l) => l.username);
 
 before(async () => {
   dir = mkdtempSync(join(tmpdir(), "ifr-app-"));
   mock = await startMock({ followers: [...bots, ...friends], following: friends.slice(0, 20), pageSize: 25 });
+  claude = await startMockAnthropic();
   const next = join(ROOT, "node_modules", "next", "dist", "bin", "next");
   server = spawn(process.execPath, [next, process.env.IFR_BUILT ? "start" : "dev", "-H", "localhost", "-p", String(PORT)], {
     cwd: ROOT,
-    env: { ...process.env, IFR_BASE_URL: mock.url, IFR_HEADLESS: "1", IFR_SPEED: "0.01", IFR_DATA_DIR: join(dir, "data"), IFR_PROFILE_DIR: join(dir, "profile") },
+    env: { ...process.env, IFR_BASE_URL: mock.url, IFR_ANTHROPIC_URL: claude.url, IFR_HEADLESS: "1", IFR_SPEED: "0.01", IFR_DATA_DIR: join(dir, "data"), IFR_PROFILE_DIR: join(dir, "profile") },
   });
   let output = "";
   server.stdout.on("data", (d) => (output += d));
@@ -56,6 +58,7 @@ after(async () => {
   await browser?.close();
   server?.kill();
   await mock?.close();
+  await claude?.close();
   rmSync(dir, { recursive: true, force: true });
 });
 
@@ -96,6 +99,37 @@ step("scan, then pick by score without touching friends", async () => {
   await page.getByText("30 people chosen for removal").waitFor();
 });
 
+step("add an Anthropic key", async () => {
+  await page.getByRole("link", { name: "Add a key" }).click();
+  await heading("AI settings").waitFor();
+  await page.getByLabel("API key").fill("sk-ant-wrong");
+  await page.getByRole("button", { name: "Save and test" }).click();
+  await page.getByText("Anthropic didn't accept this key.").waitFor();
+  assert.match(problems.pop() ?? "", /401/); // the browser notes the refused request
+  await page.getByLabel("API key").fill(GOOD_KEY);
+  await page.getByText("Sonnet", { exact: true }).click();
+  await page.getByRole("button", { name: "Save and test" }).click();
+  await page.getByText("Saved, and Claude Sonnet answered.").waitFor();
+  assert.equal(claude.state.requests.at(-1).body.model, "claude-sonnet-5-6");
+  await shot("3a-ai-settings");
+});
+
+step("Claude checks everyone undecided, and its list can be chosen and undone", async () => {
+  await page.getByRole("link", { name: "2. Pick by score" }).click();
+  await page.getByRole("button", { name: "Undo last choice" }).click();
+  claude.state.requests = [];
+  await page.getByRole("button", { name: "Check 70" }).click();
+  await page.getByText("70 people checked for").waitFor();
+  await page.getByText("Looks fake: 30. Looks real: 40.").waitFor();
+  const asked = claude.state.requests.flatMap((r) => r.body.messages[0].content.split("\n").map((l) => JSON.parse(l).username));
+  assert.equal(asked.length, 70);
+  assert.equal(asked.includes("bffqqq99999"), false, "friends are not sent to the AI");
+  await shot("3b-ai-checked");
+  await page.getByRole("button", { name: "Choose the 30 that look fake" }).click();
+  await page.getByText("Chosen for removal: 30 people.").waitFor();
+  assert.equal(removed().length, 0, "the AI must never remove anyone");
+});
+
 step("try three first", async () => {
   await page.getByRole("link", { name: "Next: remove 30" }).click();
   await page.getByLabel("Only this many now").fill("3");
@@ -110,19 +144,63 @@ step("try three first", async () => {
   await shot("5-three-done");
 });
 
+step("a daily clean-up waits for tomorrow, then continues with the choices as they are then", async () => {
+  await page.getByLabel("Only this many now").fill("");
+  await page.getByLabel("Most per day").fill("5");
+  await page.getByLabel("Continue every day by itself").check();
+  await page.getByRole("button", { name: "Start removing" }).click();
+  await page.getByText("today, then up to 5 a day until all 27 are gone").waitFor();
+  await shot("5a-daily-confirm");
+  await page.getByRole("button", { name: "Yes, start the daily clean-up" }).click();
+  await page.getByText("That's the limit for today.").waitFor();
+  await page.getByText("Next run:").waitFor();
+  assert.equal(removed().length, 5);
+  await shot("5b-daily-waiting");
+
+  // One day later: yesterday's removals are a day old, and one person was spared meanwhile.
+  const file = join(dir, "data", "removals.json");
+  const history = JSON.parse(readFileSync(file, "utf8"));
+  for (const r of Object.values(history.accounts)) r.at = new Date(Date.parse(r.at) - 24 * 3600_000).toISOString();
+  writeFileSync(file, JSON.stringify(history));
+  const spared = await page.evaluate(() => {
+    const list = JSON.parse(localStorage.ifr_followers);
+    const f = list.find((x) => x.approved === true && !x.removal);
+    f.approved = null;
+    localStorage.ifr_followers = JSON.stringify(list);
+    localStorage.ifr_daily = JSON.stringify({ ...JSON.parse(localStorage.ifr_daily), nextAt: new Date(Date.now() - 1000).toISOString() });
+    return f.username;
+  });
+  await page.goto(APP); // any page will do
+  await page.getByText("Removing followers ·").waitFor();
+  await page.getByText("Removing followers ·").waitFor({ state: "detached" });
+  assert.equal(removed().length, 10);
+  assert.equal(removed().includes(spared), false, "someone un-chosen in between must be left alone");
+
+  await page.getByRole("link", { name: "3. Remove" }).click();
+  await page.getByText("Still to go: 19 people.").waitFor();
+  await page.getByRole("button", { name: "Turn off" }).click();
+  await page.evaluate((name) => {
+    const list = JSON.parse(localStorage.ifr_followers);
+    list.find((x) => x.username === name).approved = true;
+    localStorage.ifr_followers = JSON.stringify(list);
+  }, spared);
+  await page.reload();
+  await page.getByText("20 people chosen. Nobody else will be removed.").waitFor();
+});
+
 step("reload in the middle, stop, and continue", async () => {
   await page.getByLabel("Only this many now").fill("");
   await page.getByRole("button", { name: "Start removing" }).click();
-  await page.getByRole("button", { name: "Yes, remove 27" }).click();
+  await page.getByRole("button", { name: "Yes, remove 20" }).click();
   await page.getByText("Removing followers…").waitFor();
-  await page.waitForFunction(() => /\[3\/27\]/.test(document.body.innerText));
+  await page.waitForFunction(() => /\[3\/20\]/.test(document.body.innerText));
   await page.reload();
   await page.getByText("Removing followers…").waitFor();
   await shot("6-running");
   await page.getByRole("button", { name: "Stop", exact: true }).click();
   await page.getByText(/^Stopped\. \d+ removed/).waitFor();
   const now = removed().length;
-  assert.ok(now > 3 && now < 30, `${now} removed`);
+  assert.ok(now > 10 && now < 30, `${now} removed`);
 
   // Another page: the results must still be saved.
   await page.getByText(`${30 - now} people chosen`).waitFor();
@@ -178,7 +256,7 @@ step("a limit from Instagram stops the run and is explained", async () => {
   await page.getByRole("button", { name: "Yes, remove 1" }).click();
   await page.getByText("Instagram put a temporary limit on your account.").waitFor();
   await page.getByText("Instagram limited your account recently.").waitFor();
-  await page.getByText("30 / 200").waitFor();
+  await page.getByText("25 / 200").waitFor();
   await shot("10-limit");
 });
 

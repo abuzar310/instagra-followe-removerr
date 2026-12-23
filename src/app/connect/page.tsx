@@ -4,6 +4,7 @@ import { ArrowRight, Check, Copy, FileDown, LogIn, Terminal, Users } from "lucid
 import Link from "next/link";
 import { useState } from "react";
 import JobPanel, { ErrorNote } from "@/components/JobPanel";
+import OfficialTip from "@/components/OfficialTip";
 import { PageHeader, Steps } from "@/components/ui";
 import { startJob, useJob } from "@/hooks/useJob";
 import { generateScraperScript } from "@/lib/ig-scraper-script";
@@ -23,6 +24,7 @@ export default function ConnectPage() {
   return (
     <div className="space-y-6 max-w-3xl">
       <PageHeader title="Load your followers" text="Nothing is removed in this step. It only reads your list." />
+      <OfficialTip />
       <div className="flex gap-1.5 bg-[#121214] p-1 rounded-xl" role="tablist">
         {METHODS.map((m) => (
           <button

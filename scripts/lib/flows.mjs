@@ -16,9 +16,8 @@ export async function pause(ms, control) {
 
 // ── Collect ──
 
-export async function collectList(ig, kind, total, control) {
-  const people = new Map();
-  let cursor = null;
+export async function collectList(ig, kind, total, control, { people = new Map(), cursor = null } = {}) {
+  const continuedAt = cursor;
   let reachedEnd = false;
   let blockedWaits = 0;
   let problem = null;
@@ -35,6 +34,11 @@ export async function collectList(ig, kind, total, control) {
         await pause(ms, control);
         continue;
       }
+      if (cursor && cursor === continuedAt && !STOP_KINDS.has(err.kind) && err.kind !== "network") {
+        log("ℹ️ Can't continue from last time, so I'm starting from the top.");
+        cursor = null;
+        continue;
+      }
       if (people.size === 0) throw err;
       problem = err.message;
       break;
@@ -49,7 +53,7 @@ export async function collectList(ig, kind, total, control) {
     cursor = page.next;
     await pause(between(1500, 3500), control);
   }
-  return { people, reachedEnd, problem };
+  return { people, reachedEnd, problem, cursor };
 }
 
 /**
@@ -71,6 +75,17 @@ async function fillGaps(ig, people, total, control) {
   }
 }
 
+/** A list that was cut short less than a day ago: carry on from there instead of asking for it all again. */
+function unfinishedList(username) {
+  const saved = readJson(COLLECT_FILE);
+  if (!saved?.cursor || saved.username !== username || Date.now() - new Date(saved.fetchedAt) > 24 * 3600_000) return undefined;
+  // Leave out people removed since then, or they would look like they came back.
+  const { accounts } = loadRemovals();
+  const still = saved.followers.filter((u) => !(accounts[u.username]?.status !== "failed" && accounts[u.username]?.at > saved.fetchedAt));
+  log(`↩️ Continuing last time's list (${still.length} already loaded)`);
+  return { cursor: saved.cursor, people: new Map(still.map((u) => [u.username, u])) };
+}
+
 /** `total` can include deactivated accounts Instagram never lists, so allow a small gap. */
 const looksComplete = (count, total) => total === null || count >= total * 0.95;
 
@@ -78,7 +93,7 @@ export async function collect(ig, { following = true } = {}, control) {
   const me = await ig.me();
   log(`👤 Logged in as @${me.username}${me.followers !== null ? ` · ${me.followers} followers` : ""}`);
 
-  const { people, reachedEnd, problem } = await collectList(ig, "followers", me.followers, control);
+  const { people, reachedEnd, problem, cursor } = await collectList(ig, "followers", me.followers, control, unfinishedList(me.username));
   if (problem) log(`⚠️ The list stopped early: ${problem}`);
 
   if (reachedEnd && !looksComplete(people.size, me.followers) && !control.stopping) {
@@ -112,6 +127,7 @@ export async function collect(ig, { following = true } = {}, control) {
     complete: reachedEnd && looksComplete(people.size, me.followers),
     followingComplete,
     fetchedAt: new Date().toISOString(),
+    cursor: reachedEnd ? null : cursor,
     followers: [...people.values()],
   };
   writeJson(COLLECT_FILE, result);

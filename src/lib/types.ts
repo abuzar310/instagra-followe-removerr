@@ -3,6 +3,8 @@ export interface AiAnalysis {
   confidence: number;
   reasoning: string;
   analyzed_at: string;
+  /** How much was known about them at the time. A later scan makes it worth asking again. */
+  detail?: DetailLevel;
 }
 
 /**

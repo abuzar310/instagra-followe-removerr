@@ -29,6 +29,8 @@ export async function startMock(options = {}) {
     extraProfiles: [],
     pageSize: 50,
     listEndsAfter: null, // the list stops early, like Instagram sometimes does
+    listBlocksAfter: null, // the list answers "slow down" after this many pages
+    pagesServed: [],
     removeRequest: "ok", // "ok" | "missing" (404 page) | "lies" (says ok, does nothing)
     blockAfterRemovals: null,
     searchGoesQuietAfter: null, // empty results with no error, after N searches
@@ -119,6 +121,8 @@ export async function startMock(options = {}) {
           const hits = state.followers.filter((p) => p.username.startsWith(q) || p.full_name.toLowerCase().startsWith(q));
           return json(res, 200, { users: hits.slice(0, 50).map(listUser), status: "ok" });
         }
+        if (state.listBlocksAfter !== null && state.pagesServed.length >= state.listBlocksAfter) return json(res, 429, { message: "Please wait a few minutes before you try again.", status: "fail" });
+        state.pagesServed.push(`${m[1]}:${url.searchParams.get("max_id") || 0}`);
         let list = state[m[1]];
         if (m[1] === "followers" && state.listEndsAfter !== null) list = list.slice(0, state.listEndsAfter);
         const start = Number(url.searchParams.get("max_id") || 0);

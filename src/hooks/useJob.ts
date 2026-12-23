@@ -156,21 +156,24 @@ export function useJob(): JobState {
   return useSyncExternalStore(subscribe, () => shown, () => IDLE);
 }
 
-/** Starts a job. Returns a message to show if it couldn't start. */
-export async function startJob(path: string, body?: object): Promise<string | null> {
+/** Starts a job. Returns its id, or a message to show if it couldn't start. */
+export async function postJob(path: string, body?: object): Promise<{ id: string; error: null } | { id: null; error: string }> {
   try {
     const res = await fetch(path, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(body ?? {}),
     });
-    if (res.ok) return null;
     const data = await res.json().catch(() => null);
-    return data?.error || `The app answered with an error (${res.status}).`;
+    if (res.ok && data?.id) return { id: data.id, error: null };
+    return { id: null, error: data?.error || `The app answered with an error (${res.status}).` };
   } catch {
-    return "The app isn't answering. Is it still running in your terminal?";
+    return { id: null, error: "The app isn't answering. Is it still running in your terminal?" };
   }
 }
+
+/** Starts a job. Returns a message to show if it couldn't start. */
+export const startJob = async (path: string, body?: object) => (await postJob(path, body)).error;
 
 export async function stopJob() {
   await fetch("/api/unfollow/stop", { method: "POST" }).catch(() => {});

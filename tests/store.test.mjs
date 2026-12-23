@@ -140,3 +140,27 @@ test("CSV export cannot smuggle spreadsheet formulas", () => {
   store.importFollowers([list("sneaky", { full_name: '=HYPERLINK("http://x")' })], "t");
   assert.match(store.exportCSV(store.getFollowers()), /"'=HYPERLINK\(""http:\/\/x""\)"/);
 });
+
+test("AI answers: fakes can be chosen together, people who look real are left out, and a scan asks again", () => {
+  store.importFollowers([list("xkrtz80137", { full_name: "", has_anonymous_profile_picture: true }), list("qwrtp99999", { full_name: "", has_anonymous_profile_picture: true }), list("zzbbnn55555", { you_follow: true, full_name: "" }), list("maria")], "a");
+  const say = (username, verdict, confidence, detail = "basic") => store.saveAiAnswers(new Map([[get(username).id, { verdict, confidence, reasoning: "", analyzed_at: "", detail }]]));
+  assert.deepEqual(store.getAiQueue().map((f) => f.username).at(-1), "maria", "most suspicious first");
+  assert.equal(store.getAiQueue().length, 3, "friends are not sent");
+
+  assert.equal(store.getCleanupCandidates(30).length, 2);
+  say("xkrtz80137", "real", 90);
+  say("qwrtp99999", "bot", 95);
+  say("maria", "bot", 60);
+  say("zzbbnn55555", "bot", 99);
+  assert.deepEqual(store.getCleanupCandidates(30).map((f) => f.username), ["qwrtp99999"]);
+  assert.deepEqual(store.getAiFakes().map((f) => f.username), ["qwrtp99999"], "not when unsure, never a friend");
+  assert.equal(store.getAiQueue().length, 0);
+
+  assert.equal(store.approveAiFakes().count, 1);
+  assert.deepEqual(store.getAccountsToRemove().map((f) => f.username), ["qwrtp99999"]);
+  store.revertApprovals(store.getLastCleanupUndoIds());
+  assert.equal(store.getAccountsToRemove().length, 0);
+
+  store.updateFollower(get("maria").id, { detail: "full" });
+  assert.deepEqual(store.getAiQueue().map((f) => f.username), ["maria"]);
+});

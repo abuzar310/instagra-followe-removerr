@@ -6,8 +6,9 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import Avatar from "@/components/Avatar";
 import { EmptyState, Loading, PageHeader, Stat } from "@/components/ui";
 import { useData } from "@/hooks/useData";
+import { askAi } from "@/lib/ai-client";
 import { readAiSettings } from "@/lib/ai-settings";
-import { applyFilters, clearDecision, exportCSV, exportJSON, getAccountsToRemove, getDefaultFilters, isActive, markForRemoval, markKeep, updateFollower } from "@/lib/store";
+import { applyFilters, clearDecision, exportCSV, exportJSON, getAccountsToRemove, getDefaultFilters, isActive, markForRemoval, markKeep, saveAiAnswers, updateFollower } from "@/lib/store";
 import type { Follower, ReviewFilters } from "@/lib/types";
 import { count, downloadFile, people, scoreColor, shortDate } from "@/lib/utils";
 
@@ -354,21 +355,9 @@ function AiCheck({ f }: { f: Follower }) {
     setBusy(true);
     setError(null);
     try {
-      const { username, full_name, biography, followers_count, following_count, posts_count, is_private, is_verified, is_business, account_age_days, external_url } = f;
-      const res = await fetch("/api/ai/analyze", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          ...settings,
-          profile: {
-            username, full_name, biography, followers_count, following_count, posts_count, is_private, is_verified, is_business, account_age_days, external_url,
-            has_profile_pic: f.detail === "name" ? null : f.has_profile_pic,
-          },
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok || !data.verdict) throw new Error(data.error || "The AI check failed.");
-      updateFollower(f.id, { ai_analysis: { verdict: data.verdict, confidence: data.confidence, reasoning: data.reasoning, analyzed_at: new Date().toISOString() } });
+      const { answers } = await askAi(settings, [f]);
+      if (!answers.size) throw new Error("The AI didn't give an answer. Try again.");
+      saveAiAnswers(answers);
     } catch (err) {
       setError((err as Error).message);
     } finally {

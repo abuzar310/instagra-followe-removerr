@@ -38,7 +38,7 @@ function ending(job: JobState): string {
     case "check":
       return `${stopped}${counts.verified.toLocaleString()} still follow you, ${counts.unfollowed.toLocaleString()} no longer do.`;
     case "remove": {
-      const why = result?.stoppedBy === "daily" ? " That's today's limit. Start again tomorrow and it continues from here."
+      const why = result?.stoppedBy === "daily" ? " That's the limit for today. The rest can go tomorrow."
         : result?.stoppedBy === "limit" ? " That's the number you chose for this run." : "";
       return `${stopped}${counts.removed.toLocaleString()} removed and double-checked.${why}`;
     }
@@ -107,7 +107,7 @@ export default function JobPanel({ kinds, children }: { kinds: JobKind[]; childr
           )}
           {job.imported && !job.imported.complete && (
             <p className="text-sm text-[#eab308] mt-1">
-              Instagram didn&apos;t show the whole list this time. Load again later to fill in the rest; nobody is added twice.
+              Instagram didn&apos;t show the whole list this time. Load again within a day and it continues from there. Nobody is added twice.
             </p>
           )}
         </div>

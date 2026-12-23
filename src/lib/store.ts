@@ -1,7 +1,8 @@
 import { v4 as uuid } from "uuid";
+import type { DailyPlan } from "./daily.ts";
 import { type RawRow, cleanUsername, readRow } from "./import-data.ts";
 import { DEFAULT_RULES, withScore } from "./scoring.ts";
-import type { DashboardStats, Follower, ImportBatch, Removal, ReviewFilters, Rule, WhitelistEntry } from "./types.ts";
+import type { AiAnalysis, DashboardStats, Follower, ImportBatch, Removal, ReviewFilters, Rule, WhitelistEntry } from "./types.ts";
 
 export { scoreFollower } from "./scoring.ts";
 
@@ -10,6 +11,7 @@ const RULES_KEY = "ifr_rules";
 const BATCHES_KEY = "ifr_batches";
 const WHITELIST_KEY = "ifr_whitelist";
 const CLEANUP_UNDO_KEY = "ifr_cleanup_undo_ids";
+const DAILY_KEY = "ifr_daily";
 
 // ── Storage ──
 // Values are parsed once and kept in memory, so pages with thousands of rows stay
@@ -148,23 +150,57 @@ export function isProtected(f: Follower): boolean {
   return f.you_follow === true || f.is_verified || f.approved === false || isWhitelisted(f);
 }
 
+/** Nobody has decided about them yet, and nothing protects them. */
+function isOpen(f: Follower): boolean {
+  return f.approved === null && isActive(f) && !isProtected(f);
+}
+
+/** How sure the AI must be before its answer counts for bulk choices. */
+export const AI_SURE = 70;
+const aiSays = (f: Follower, verdict: AiAnalysis["verdict"]) => f.ai_analysis?.verdict === verdict && f.ai_analysis.confidence >= AI_SURE;
+
+/** The AI is fairly sure a real person is behind them, so the score alone doesn't pick them. */
+export const aiSaysReal = (f: Follower) => aiSays(f, "real");
+
 export function getCleanupCandidates(threshold: number, list: Follower[] = getFollowers()): Follower[] {
-  return list.filter((f) => f.suspicion_score >= threshold && f.approved === null && isActive(f) && !isProtected(f));
+  return list.filter((f) => f.suspicion_score >= threshold && isOpen(f) && !aiSaysReal(f));
+}
+
+/** Undecided people the AI is fairly sure are fake. */
+export function getAiFakes(list: Follower[] = getFollowers()): Follower[] {
+  return list.filter((f) => isOpen(f) && aiSays(f, "bot"));
+}
+
+/** Undecided people the AI hasn't judged yet, or judged before their profile was scanned. Most suspicious first. */
+export function getAiQueue(list: Follower[] = getFollowers()): Follower[] {
+  return list
+    .filter((f) => isOpen(f) && (!f.ai_analysis || f.ai_analysis.verdict === "unknown" || (f.detail === "full" && f.ai_analysis.detail !== "full")))
+    .sort((a, b) => b.suspicion_score - a.suspicion_score);
+}
+
+export function saveAiAnswers(answers: Map<string, AiAnalysis>) {
+  if (!answers.size) return;
+  writeFollowers(getFollowers().map((f) => (answers.has(f.id) ? { ...f, ai_analysis: answers.get(f.id) } : f)));
 }
 
 export function countAboveScore(threshold: number): number {
   return getCleanupCandidates(threshold).length;
 }
 
-/** Marks everyone at or above the score for removal. Returns their ids for undo. */
-export function approveAboveScore(threshold: number): { count: number; ids: string[] } {
-  const ids = getCleanupCandidates(threshold).map((f) => f.id);
+/** Chooses many people at once, remembering them so it can be undone. */
+function approveAll(list: Follower[]): { count: number; ids: string[] } {
+  const ids = list.map((f) => f.id);
   if (ids.length) {
     updateFollowers(ids, { reviewed: true, approved: true });
     write(CLEANUP_UNDO_KEY, ids);
   }
   return { count: ids.length, ids };
 }
+
+/** Marks everyone at or above the score for removal. Returns their ids for undo. */
+export const approveAboveScore = (threshold: number) => approveAll(getCleanupCandidates(threshold));
+
+export const approveAiFakes = () => approveAll(getAiFakes());
 
 export function revertApprovals(ids: string[]): number {
   const undo = new Set(ids);
@@ -177,6 +213,11 @@ export function revertApprovals(ids: string[]): number {
 export function getLastCleanupUndoIds(): string[] {
   return read<string[]>(CLEANUP_UNDO_KEY, []);
 }
+
+// ── Daily clean-up ──
+
+export const getDaily = () => read<DailyPlan | null>(DAILY_KEY, null);
+export const saveDaily = (plan: DailyPlan | null) => write(DAILY_KEY, plan);
 
 // ── Scoring ──
 
@@ -315,7 +356,7 @@ export function applyRemovals(results: { username: string; status: Removal["stat
 }
 
 export function clearAll() {
-  for (const key of [FOLLOWERS_KEY, BATCHES_KEY, CLEANUP_UNDO_KEY]) {
+  for (const key of [FOLLOWERS_KEY, BATCHES_KEY, CLEANUP_UNDO_KEY, DAILY_KEY]) {
     localStorage.removeItem(key);
     cache.delete(key);
   }
