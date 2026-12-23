@@ -142,24 +142,24 @@
 </head>
 <body>
   <div class="header">
-    <h1>Insta Follower Review</h1>
-    <div id="userInfo" class="user-info"></div>
+    <h1>Instagram Follower Remover</h1>
   </div>
 
   <div class="tabs">
-    <div class="tab active" data-tab="fetch">Fetch Data</div>
-    <div class="tab" data-tab="unfollow">Unfollow</div>
+    <div class="tab active" data-tab="fetch">Load followers</div>
+    <div class="tab" data-tab="unfollow">Remove</div>
   </div>
 
   <!-- ── Fetch Tab ── -->
   <div id="tabFetch" class="content">
-    <p style="color:#52525b; font-size:12px; margin-bottom:12px;">
-      Fetch all your followers and following from Instagram. Data downloads as JSON — import it in the app.
+    <p style="color:#a1a1aa; font-size:12px; margin-bottom:12px;">
+      Reads your followers and who you follow, then saves a file. Import it in the app. Nothing is changed.
     </p>
 
-    <button id="btnFetch" class="btn btn-primary" style="width:100%; justify-content:center;">
-      🔍 Start Fetch
-    </button>
+    <div style="display:flex; gap:8px;">
+      <button id="btnFetch" class="btn btn-primary" style="flex:1; justify-content:center;" disabled>Load followers</button>
+      <button id="btnStopFetch" class="btn btn-secondary" disabled>Stop</button>
+    </div>
 
     <div id="fetchStatus" class="hidden"></div>
 
@@ -174,28 +174,23 @@
           <div class="value" id="followingCount">0</div>
         </div>
       </div>
-      <div class="progress-bar">
-        <div class="progress-fill" id="fetchProgressFill" style="width:0%"></div>
-      </div>
     </div>
   </div>
 
   <!-- ── Unfollow Tab ── -->
   <div id="tabUnfollow" class="content hidden">
-    <p style="color:#52525b; font-size:12px; margin-bottom:12px;">
-      Paste the unfollow queue JSON from the app, then click Start. The extension unfollows automatically over 6 hours.
+    <p style="color:#a1a1aa; font-size:12px; margin-bottom:12px;">
+      Paste the contents of to-unfollow.json (Remove page, Other ways to run it). Removes one a minute, at most 200 a day, and stops if Instagram sets a limit.
     </p>
 
-    <textarea id="queueInput" placeholder='Paste queue from the app here...
-
-Format: [{"profileId":"123","username":"user1"}, ...]'></textarea>
+    <textarea id="queueInput" placeholder='[{"username":"user1"}, {"username":"user2"}]'></textarea>
 
     <div style="display:flex; gap:8px; margin-top:10px;">
       <button id="btnUnfollow" class="btn btn-danger" style="flex:1; justify-content:center;" disabled>
-        ▶ Start Unfollow
+        Start removing
       </button>
       <button id="btnStopUnfollow" class="btn btn-secondary" style="flex:0; justify-content:center;" disabled>
-        ■ Stop
+        Stop
       </button>
     </div>
 
@@ -208,7 +203,7 @@ Format: [{"profileId":"123","username":"user1"}, ...]'></textarea>
           <div class="value" id="unfollowProgressText">0 / 0</div>
         </div>
         <div class="stat-box">
-          <div class="label">Done</div>
+          <div class="label">Removed</div>
           <div class="value" id="unfollowDoneCount">0</div>
         </div>
       </div>

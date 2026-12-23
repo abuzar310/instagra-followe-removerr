@@ -55,5 +55,8 @@ scripts/.check-tmp-*.json
 scripts/.check-followers-progress.json
 
 # Downloaded unfollow lists
-unfollow/
+/unfollow/
 /to-unfollow.json
+
+# Downloaded followers and removal history
+.ifr-data/

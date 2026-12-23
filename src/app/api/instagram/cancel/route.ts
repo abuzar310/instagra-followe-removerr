@@ -1,16 +1,6 @@
-import { NextResponse } from "next/server"
-import { cancelBrowserLock } from "@/lib/browser-lock"
+import { stopJob } from "@/lib/jobs";
 
-/* ── POST /api/instagram/cancel ──
- * Cancels whatever Connect job holds the browser lock (auth or collect).
- */
+/** POST: stop whatever is running, after its current step. */
 export async function POST() {
-  const result = cancelBrowserLock()
-  return NextResponse.json({
-    ok: result.cancelled,
-    owner: result.owner,
-    message: result.cancelled
-      ? `Cancelled ${result.owner}`
-      : "No active Connect job",
-  })
+  return Response.json({ ok: stopJob() });
 }

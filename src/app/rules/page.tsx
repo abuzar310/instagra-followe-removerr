@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { useData } from "@/hooks/useData";
 import { v4 as uuid } from "uuid";
+import { hasOldDefaultRules } from "@/lib/scoring";
 import type { Rule, RuleField, RuleOperator } from "@/lib/types";
 import { SlidersHorizontal, RotateCcw, Plus, X, AlertCircle } from "lucide-react";
 
@@ -21,7 +22,6 @@ const FIELD_OPTIONS: { value: RuleField; label: string }[] = [
   { value: "account_age_days", label: "Account Age (days)" },
   { value: "followers_following_ratio", label: "Followers / Following Ratio" },
   { value: "username_digit_count", label: "Digits in Username" },
-  // 🆕 Fake detection fields
   { value: "is_all_digits_username", label: "All-Digits Username" },
   { value: "is_username_gibberish", label: "Gibberish Username (No Vowels)" },
   { value: "trailing_digit_count", label: "Trailing Digits in Username" },
@@ -32,8 +32,8 @@ const FIELD_OPTIONS: { value: RuleField; label: string }[] = [
 ];
 
 const OPERATOR_OPTIONS: { value: RuleOperator; label: string; type: "num" | "str" | "bool" }[] = [
-  { value: "gt", label: "Greater than (>", type: "num" },
-  { value: "lt", label: "Less than (<", type: "num" },
+  { value: "gt", label: "Greater than (>)", type: "num" },
+  { value: "lt", label: "Less than (<)", type: "num" },
   { value: "eq", label: "Equals (=)", type: "num" },
   { value: "neq", label: "Not equals (≠)", type: "num" },
   { value: "contains", label: "Contains", type: "str" },
@@ -82,13 +82,20 @@ export default function RulesPage() {
     saveRules(updated);
   };
 
+  const outdated = hasOldDefaultRules(rules);
   const activeCount = rules.filter((r) => r.enabled).length;
 
   return (
     <div className="space-y-6">
+      {outdated && (
+        <div className="card p-4 flex items-center gap-3 flex-wrap text-sm">
+          <span className="text-[#eab308] flex-1 min-w-60">You still have the old rules, which count the same thing twice and mark private accounts as suspicious. The new defaults are fairer.</span>
+          <button className="btn btn-primary text-sm" onClick={resetRules}>Use the new rules</button>
+        </div>
+      )}
       <div className="flex items-center justify-between flex-wrap gap-3">
         <div>
-          <h1 className="text-xl font-semibold text-white">Suspicion Rules</h1>
+          <h1 className="text-xl font-semibold text-white">Scoring rules</h1>
           <p className="text-sm text-[#a1a1aa] mt-0.5">
             {activeCount} of {rules.length} rules active
           </p>
@@ -111,7 +118,7 @@ export default function RulesPage() {
       {/* Info card */}
       <div className="card p-4">
         <p className="text-sm text-[#a1a1aa] leading-relaxed">
-          Rules check each profile and assign suspicion points. Profiles scoring <strong className="text-white">30+</strong> are flagged, <strong className="text-white">60+</strong> are high risk. Adjust point values to control how much each rule contributes.
+          Each rule that matches adds points, up to 100. <strong className="text-white">30+</strong> counts as suspicious, <strong className="text-white">60+</strong> as very suspicious. Unknown details never add points, so rules about posts, followers and bios only count after a scan.
         </p>
       </div>
 
@@ -119,7 +126,7 @@ export default function RulesPage() {
       {rules.length === 0 ? (
         <div className="card p-12 text-center">
           <SlidersHorizontal size={36} className="mx-auto mb-3 text-[#27272a]" />
-          <p className="text-sm text-[#52525b]">No rules defined.</p>
+          <p className="text-sm text-[#8b8b94]">No rules defined.</p>
         </div>
       ) : (
         <div className="space-y-2">
@@ -127,13 +134,16 @@ export default function RulesPage() {
             const opLabel = OPERATOR_OPTIONS.find((o) => o.value === rule.operator)?.label || rule.operator;
             const fieldLabel = FIELD_OPTIONS.find((f) => f.value === rule.field)?.label || rule.field;
             return (
-              <div key={rule.id} className="card p-4 flex items-center gap-4">
+              <div key={rule.id} className="card p-4 flex flex-wrap sm:flex-nowrap items-center gap-x-4 gap-y-3">
                 {/* Toggle */}
                 <button
                   className={`relative w-9 h-5 rounded-full transition-colors shrink-0 ${
                     rule.enabled ? "bg-[#6366f1]" : "bg-[#27272a]"
                   }`}
                   onClick={() => handleToggle(rule.id)}
+                  role="switch"
+                  aria-checked={rule.enabled}
+                  aria-label={rule.name}
                 >
                   <div
                     className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white transition-transform ${
@@ -142,18 +152,18 @@ export default function RulesPage() {
                   />
                 </button>
 
-                {/* Info */}
-                <div className="flex-1 min-w-0">
+                {/* Info: on phones it fills the first line, with the slider below */}
+                <div className="flex-1 basis-[calc(100%-4rem)] sm:basis-0 min-w-0">
                   <div className="text-sm font-medium text-white">{rule.name}</div>
-                  <div className="text-xs text-[#52525b] mt-0.5 font-mono">
-                    {fieldLabel} {opLabel} {rule.value || "—"}
-                    {!rule.enabled && <span className="ml-2 text-[#52525b] italic">(disabled)</span>}
+                  <div className="text-xs text-[#8b8b94] mt-0.5 font-mono">
+                    {fieldLabel} {opLabel} {rule.value}
+                    {!rule.enabled && <span className="ml-2 text-[#8b8b94] italic">(disabled)</span>}
                   </div>
                 </div>
 
                 {/* Points slider */}
                 <div className="flex items-center gap-2 shrink-0">
-                  <span className="text-xs text-[#52525b] font-mono">Pts</span>
+                  <span className="text-xs text-[#8b8b94] font-mono">Pts</span>
                   <input
                     type="range"
                     min={1}
@@ -171,7 +181,7 @@ export default function RulesPage() {
                 <div className="w-2 h-2 rounded-full shrink-0" style={{ background: rule.color || "#6366f1" }} />
 
                 {/* Delete */}
-                <button className="btn btn-ghost btn-sm p-1.5" onClick={() => handleDelete(rule.id)} title="Delete">
+                <button className="btn btn-ghost btn-icon" onClick={() => handleDelete(rule.id)} title="Delete" aria-label={`Delete ${rule.name}`}>
                   <X size={14} />
                 </button>
               </div>
@@ -193,10 +203,6 @@ function NewRuleForm({ onSave }: { onSave: () => void }) {
   const [error, setError] = useState("");
 
   const availableOps = getOpsForField(field);
-  // Reset operator if current one not available
-  if (!availableOps.includes(operator) && availableOps.length > 0) {
-    // handled via handleFieldChange
-  }
 
   const handleFieldChange = (f: RuleField) => {
     setField(f);
@@ -204,9 +210,12 @@ function NewRuleForm({ onSave }: { onSave: () => void }) {
     if (!ops.includes(operator)) setOperator(ops[0]);
   };
 
+  const isBool = operator === "is_true" || operator === "is_false";
+
   const handleSave = () => {
     if (!name.trim()) { setError("Give the rule a name."); return; }
-    const isBool = operator === "is_true" || operator === "is_false";
+    if (!isBool && !value.trim()) { setError("Fill in the value to compare with."); return; }
+    if (NUMERIC_FIELDS.has(field) && !Number.isFinite(Number(value))) { setError("The value must be a number, like 1000."); return; }
 
     const newRule: Rule = {
       id: uuid(),
@@ -221,8 +230,6 @@ function NewRuleForm({ onSave }: { onSave: () => void }) {
     onSave();
   };
 
-  const isBool = operator === "is_true" || operator === "is_false";
-
   return (
     <div className="card p-5">
       <h3 className="text-sm font-semibold text-white/80 mb-4">New Rule</h3>
@@ -233,11 +240,11 @@ function NewRuleForm({ onSave }: { onSave: () => void }) {
       )}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 mb-4">
         <div>
-          <label className="block text-xs font-semibold uppercase tracking-wider text-[#52525b] mb-1">Name</label>
+          <label className="block text-xs font-semibold text-[#8b8b94] mb-1">Name</label>
           <input className="input w-full" value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. High following" />
         </div>
         <div>
-          <label className="block text-xs font-semibold uppercase tracking-wider text-[#52525b] mb-1">Field</label>
+          <label className="block text-xs font-semibold text-[#8b8b94] mb-1">Field</label>
           <select className="select w-full" value={field} onChange={(e) => handleFieldChange(e.target.value as RuleField)}>
             {FIELD_OPTIONS.map((o) => (
               <option key={o.value} value={o.value}>{o.label}</option>
@@ -245,7 +252,7 @@ function NewRuleForm({ onSave }: { onSave: () => void }) {
           </select>
         </div>
         <div>
-          <label className="block text-xs font-semibold uppercase tracking-wider text-[#52525b] mb-1">Operator</label>
+          <label className="block text-xs font-semibold text-[#8b8b94] mb-1">Operator</label>
           <select className="select w-full" value={operator} onChange={(e) => setOperator(e.target.value as RuleOperator)}>
             {availableOps.map((op) => (
               <option key={op} value={op}>{OPERATOR_OPTIONS.find((o) => o.value === op)?.label || op}</option>
@@ -254,7 +261,7 @@ function NewRuleForm({ onSave }: { onSave: () => void }) {
         </div>
         {!isBool && (
           <div>
-            <label className="block text-xs font-semibold uppercase tracking-wider text-[#52525b] mb-1">Value</label>
+            <label className="block text-xs font-semibold text-[#8b8b94] mb-1">Value</label>
             <input
               className="input w-full"
               value={value}
@@ -264,7 +271,7 @@ function NewRuleForm({ onSave }: { onSave: () => void }) {
           </div>
         )}
         <div>
-          <label className="block text-xs font-semibold uppercase tracking-wider text-[#52525b] mb-1">Points</label>
+          <label className="block text-xs font-semibold text-[#8b8b94] mb-1">Points</label>
           <div className="flex items-center gap-2">
             <input
               type="range"

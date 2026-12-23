@@ -1,123 +1,177 @@
-import type { Follower, Rule, ImportBatch, ReviewFilters, SortField, SortOrder, DashboardStats, InstagramCookies, UnfollowEntry, UnfollowStatus, WhitelistEntry } from "./types";
 import { v4 as uuid } from "uuid";
+import { type RawRow, cleanUsername, readRow } from "./import-data.ts";
+import { DEFAULT_RULES, withScore } from "./scoring.ts";
+import type { DashboardStats, Follower, ImportBatch, Removal, ReviewFilters, Rule, WhitelistEntry } from "./types.ts";
 
-const STORAGE_KEY = "ifr_followers";
+export { scoreFollower } from "./scoring.ts";
+
+const FOLLOWERS_KEY = "ifr_followers";
 const RULES_KEY = "ifr_rules";
 const BATCHES_KEY = "ifr_batches";
-const IG_COOKIES_KEY = "ifr_ig_cookies";
 const WHITELIST_KEY = "ifr_whitelist";
-const UNFOLLOW_QUEUE_KEY = "ifr_unfollow_queue";
+const CLEANUP_UNDO_KEY = "ifr_cleanup_undo_ids";
 
-// ── Default rules ──
-const DEFAULT_RULES: Rule[] = [
-  { id: uuid(), name: "Zero posts", field: "posts_count", operator: "eq", value: "0", points: 30, enabled: true, color: "#ef4444" },
-  { id: uuid(), name: "Few followers (<20)", field: "followers_count", operator: "lt", value: "20", points: 20, enabled: true, color: "#f97316" },
-  { id: uuid(), name: "Zero followers", field: "is_followers_zero", operator: "is_true", value: "", points: 20, enabled: true, color: "#ef4444" },
-  { id: uuid(), name: "High following (>1000)", field: "following_count", operator: "gt", value: "1000", points: 20, enabled: true, color: "#eab308" },
-  { id: uuid(), name: "Following >> followers", field: "followers_following_ratio", operator: "lt", value: "0.3", points: 25, enabled: true, color: "#ec4899" },
-  { id: uuid(), name: "Following >> followers (extreme)", field: "followers_following_ratio", operator: "eq", value: "0", points: 15, enabled: true, color: "#f97316" },
-  { id: uuid(), name: "All-digits username", field: "is_all_digits_username", operator: "is_true", value: "", points: 25, enabled: true, color: "#ef4444" },
-  { id: uuid(), name: "Gibberish username (no vowels)", field: "is_username_gibberish", operator: "is_true", value: "", points: 15, enabled: true, color: "#8b5cf6" },
-  { id: uuid(), name: "Many numbers in username", field: "username_digit_count", operator: "gt", value: "4", points: 10, enabled: true, color: "#a855f7" },
-  { id: uuid(), name: "Username trailing digits (5+)", field: "trailing_digit_count", operator: "gt", value: "4", points: 10, enabled: true, color: "#f97316" },
-  { id: uuid(), name: "No profile pic", field: "has_profile_pic", operator: "is_false", value: "", points: 15, enabled: true, color: "#06b6d4" },
-  { id: uuid(), name: "Default profile picture", field: "is_default_profile_pic", operator: "is_true", value: "", points: 10, enabled: true, color: "#06b6d4" },
-  { id: uuid(), name: "Empty bio", field: "is_bio_empty", operator: "is_true", value: "", points: 10, enabled: true, color: "#eab308" },
-  { id: uuid(), name: "No full name", field: "is_full_name_empty", operator: "is_true", value: "", points: 5, enabled: true, color: "#6b7280" },
-  { id: uuid(), name: "Zero following", field: "is_following_zero", operator: "is_true", value: "", points: 10, enabled: true, color: "#ef4444" },
-  { id: uuid(), name: "Not verified", field: "is_verified", operator: "is_false", value: "", points: 5, enabled: true, color: "#6b7280" },
-  { id: uuid(), name: "Private account", field: "is_private", operator: "is_true", value: "", points: 5, enabled: true, color: "#6b7280" },
-];
+// ── Storage ──
+// Values are parsed once and kept in memory, so pages with thousands of rows stay
+// quick. `version` goes up on every change so React knows when to redraw.
 
-// ── Read / Write ──
-function read<T>(key: string, fallback: T): T {
-  if (typeof window === "undefined") return fallback;
-  try {
-    const raw = localStorage.getItem(key);
-    return raw ? JSON.parse(raw) : fallback;
-  } catch { return fallback; }
+const cache = new Map<string, unknown>();
+const listeners = new Set<() => void>();
+let version = 0;
+
+function changed() {
+  version++;
+  for (const listener of listeners) listener();
 }
 
-function write<T>(key: string, data: T) {
+export function subscribe(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
+export const getVersion = () => version;
+
+if (typeof window !== "undefined") {
+  // Another tab changed something: forget our copy.
+  window.addEventListener?.("storage", (e) => {
+    if (e.key === null) cache.clear();
+    else cache.delete(e.key);
+    changed();
+  });
+}
+
+function read<T>(key: string, fallback: T): T {
+  if (typeof window === "undefined") return fallback;
+  if (cache.has(key)) return cache.get(key) as T;
+  let value = fallback;
+  try {
+    const raw = localStorage.getItem(key);
+    if (raw) value = JSON.parse(raw) ?? fallback;
+  } catch {}
+  cache.set(key, value);
+  return value;
+}
+
+function write<T>(key: string, value: T) {
   if (typeof window === "undefined") return;
-  localStorage.setItem(key, JSON.stringify(data));
+  localStorage.setItem(key, JSON.stringify(value));
+  cache.set(key, value);
+  changed();
+}
+
+/** Browsers give each site about 5 MB. Photo links are the bulk of it, and they expire anyway. */
+function writeFollowers(list: Follower[]) {
+  try {
+    write(FOLLOWERS_KEY, list);
+  } catch {
+    try {
+      write(FOLLOWERS_KEY, list.map((f) => (f.profile_pic_url ? { ...f, profile_pic_url: "" } : f)));
+    } catch {
+      throw new Error("Your browser's storage is full. Download a backup, clear old data, then try again.");
+    }
+  }
 }
 
 // ── Followers ──
+
+/** Older versions saved unknown counts as 0 and had no `detail`. */
+function upgrade(f: Follower): Follower {
+  if (f.detail) return f;
+  const blank = !f.following_count && !f.followers_count && !f.posts_count && !f.biography;
+  return {
+    ...f,
+    detail: blank ? "basic" : "full",
+    followers_count: blank ? null : f.followers_count,
+    following_count: f.following_count || null,
+    posts_count: blank ? null : f.posts_count,
+  };
+}
+
 export function getFollowers(): Follower[] {
-  return read<Follower[]>(STORAGE_KEY, []);
+  const list = read<Follower[]>(FOLLOWERS_KEY, EMPTY_FOLLOWERS);
+  if (!list.some((f) => !f.detail)) return list;
+  // Rebuild in memory only: reading must not write. The next save stores it.
+  const rules = getRules();
+  const upgraded = list.map((f) => (f.detail ? f : withScore(upgrade(f), rules)));
+  cache.set(FOLLOWERS_KEY, upgraded);
+  return upgraded;
+}
+const EMPTY_FOLLOWERS: Follower[] = [];
+
+/** Still follows you, as far as we know. */
+export function isActive(f: Follower): boolean {
+  return f.cross_check_status !== "unfollowed" && f.removal?.status !== "removed" && f.removal?.status !== "gone";
+}
+
+export function getAccountsToRemove(list: Follower[] = getFollowers()): Follower[] {
+  return list.filter((f) => f.approved === true && isActive(f));
+}
+
+export function updateFollowers(ids: Iterable<string>, patch: Partial<Follower>): Follower[] {
+  const wanted = new Set(ids);
+  const list = getFollowers().map((f) => (wanted.has(f.id) ? { ...f, ...patch } : f));
+  writeFollowers(list);
+  return list;
 }
 
 export function updateFollower(id: string, patch: Partial<Follower>): Follower[] {
-  const list = getFollowers();
-  const idx = list.findIndex((f) => f.id === id);
-  if (idx === -1) return list;
-  list[idx] = { ...list[idx], ...patch };
-  write(STORAGE_KEY, list);
-  return list;
+  return updateFollowers([id], patch);
 }
 
 export function deleteFollowers(ids: string[]): Follower[] {
-  const list = getFollowers().filter((f) => !ids.includes(f.id));
-  write(STORAGE_KEY, list);
+  const gone = new Set(ids);
+  const list = getFollowers().filter((f) => !gone.has(f.id));
+  writeFollowers(list);
   return list;
 }
 
-const CLEANUP_UNDO_KEY = "ifr_cleanup_undo_ids";
+// ── Decisions ──
 
-/** Count accounts at or above a suspicion threshold (excludes whitelist + already kept). */
-export function countAboveScore(threshold: number): number {
-  const wlIds = new Set(getWhitelist().map((w) => w.id));
-  const wlUsernames = new Set(getWhitelist().map((w) => w.username.toLowerCase()));
-  return getFollowers().filter((f) => {
-    if (f.suspicion_score < threshold) return false;
-    if (f.approved === false) return false; // already kept
-    if (wlIds.has(f.id) || wlUsernames.has(f.username.toLowerCase())) return false;
-    return true;
-  }).length;
+export function markForRemoval(ids: string[]) {
+  removeFromWhitelist(ids);
+  updateFollowers(ids, { reviewed: true, approved: true });
 }
 
-/**
- * Bulk-approve everyone with suspicion_score >= threshold for unfollow.
- * Skips whitelisted and already-kept accounts. Returns newly approved IDs for undo.
- */
+export function markKeep(ids: string[]) {
+  const wanted = new Set(ids);
+  addToWhitelist(getFollowers().filter((f) => wanted.has(f.id)));
+  updateFollowers(ids, { reviewed: true, approved: false });
+}
+
+export function clearDecision(ids: string[]) {
+  removeFromWhitelist(ids);
+  updateFollowers(ids, { reviewed: false, approved: null });
+}
+
+/** People bulk cleanup must never touch, whatever their score. */
+export function isProtected(f: Follower): boolean {
+  return f.you_follow === true || f.is_verified || f.approved === false || isWhitelisted(f);
+}
+
+export function getCleanupCandidates(threshold: number, list: Follower[] = getFollowers()): Follower[] {
+  return list.filter((f) => f.suspicion_score >= threshold && f.approved === null && isActive(f) && !isProtected(f));
+}
+
+export function countAboveScore(threshold: number): number {
+  return getCleanupCandidates(threshold).length;
+}
+
+/** Marks everyone at or above the score for removal. Returns their ids for undo. */
 export function approveAboveScore(threshold: number): { count: number; ids: string[] } {
-  const wlIds = new Set(getWhitelist().map((w) => w.id));
-  const wlUsernames = new Set(getWhitelist().map((w) => w.username.toLowerCase()));
-  const list = getFollowers();
-  const ids: string[] = [];
-
-  const updated = list.map((f) => {
-    if (f.suspicion_score < threshold) return f;
-    if (f.approved === true) return f; // already approved — don't include in undo batch
-    if (f.approved === false) return f;
-    if (wlIds.has(f.id) || wlUsernames.has(f.username.toLowerCase())) return f;
-    ids.push(f.id);
-    return { ...f, reviewed: true, approved: true as const };
-  });
-
-  write(STORAGE_KEY, updated);
-  write(CLEANUP_UNDO_KEY, ids);
-  // Ensure they're not on the whitelist
-  if (ids.length > 0) removeFromWhitelist(ids);
+  const ids = getCleanupCandidates(threshold).map((f) => f.id);
+  if (ids.length) {
+    updateFollowers(ids, { reviewed: true, approved: true });
+    write(CLEANUP_UNDO_KEY, ids);
+  }
   return { count: ids.length, ids };
 }
 
-/** Revert a previous bulk approve (set those IDs back to unreviewed). */
 export function revertApprovals(ids: string[]): number {
-  if (ids.length === 0) return 0;
-  const idSet = new Set(ids);
-  const list = getFollowers();
-  let reverted = 0;
-  const updated = list.map((f) => {
-    if (!idSet.has(f.id)) return f;
-    if (f.approved !== true) return f;
-    reverted++;
-    return { ...f, reviewed: false, approved: null };
-  });
-  write(STORAGE_KEY, updated);
-  localStorage.removeItem(CLEANUP_UNDO_KEY);
-  return reverted;
+  const undo = new Set(ids);
+  const affected = getFollowers().filter((f) => undo.has(f.id) && f.approved === true && isActive(f)).map((f) => f.id);
+  updateFollowers(affected, { reviewed: false, approved: null });
+  write(CLEANUP_UNDO_KEY, []);
+  return affected.length;
 }
 
 export function getLastCleanupUndoIds(): string[] {
@@ -125,165 +179,151 @@ export function getLastCleanupUndoIds(): string[] {
 }
 
 // ── Scoring ──
-function evaluateRule(f: Follower, rule: Rule): boolean {
-  const getVal = (): number | string | boolean => {
-    switch (rule.field) {
-      case "following_count": return f.following_count;
-      case "followers_count": return f.followers_count;
-      case "posts_count": return f.posts_count;
-      case "has_profile_pic": return f.has_profile_pic;
-      case "username": return f.username.toLowerCase();
-      case "full_name": return f.full_name.toLowerCase();
-      case "biography": return (f.biography || "").toLowerCase();
-      case "account_age_days": return f.account_age_days ?? 0;
-      case "is_verified": return f.is_verified;
-      case "is_private": return f.is_private;
-      case "is_business": return f.is_business;
-      case "username_digit_count": return (f.username.match(/\d/g) || []).length;
-      case "followers_following_ratio": return f.following_count > 0 ? f.followers_count / f.following_count : 0;
-      // 🆕 Fake detection computed fields
-      case "is_default_profile_pic": return !f.has_profile_pic && !!f.profile_pic_url;
-      case "is_all_digits_username": return /^\d+$/.test(f.username);
-      case "is_username_gibberish": return f.username.length >= 4 && !/[aeiou]/i.test(f.username);
-      case "is_bio_empty": return !f.biography || f.biography.trim() === "";
-      case "is_full_name_empty": return !f.full_name || f.full_name.trim() === "";
-      case "is_followers_zero": return f.followers_count === 0;
-      case "is_following_zero": return f.following_count === 0;
-      case "trailing_digit_count": return (f.username.match(/\d+$/)?.[0]?.length || 0);
-    }
-  };
-  const val = getVal();
-  const target = ["is_true", "is_false"].includes(rule.operator) ? rule.operator === "is_true" : rule.operator === "gt" || rule.operator === "lt" ? parseFloat(rule.value) : rule.value;
 
-  switch (rule.operator) {
-    case "gt": return typeof val === "number" && val > (target as number);
-    case "lt": return typeof val === "number" && val < (target as number);
-    case "eq": return val === target;
-    case "neq": return val !== target;
-    case "contains": return typeof val === "string" && val.includes(target as string);
-    case "not_contains": return typeof val === "string" && !val.includes(target as string);
-    case "is_true": return val === true;
-    case "is_false": return val === false;
-  }
-}
-
-export function scoreFollower(f: Follower, rules: Rule[]): { score: number; reasons: string[] } {
-  let score = 0;
-  const reasons: string[] = [];
-  for (const rule of rules) {
-    if (!rule.enabled) continue;
-    if (evaluateRule(f, rule)) {
-      score += rule.points;
-      reasons.push(rule.name);
-    }
-  }
-  return { score: Math.min(score, 100), reasons };
-}
-
-export function scoreAll(rules?: Rule[]): Follower[] {
-  const list = getFollowers();
-  const activeRules = rules ?? getRules();
-  const scored = list.map((f) => {
-    const { score, reasons } = scoreFollower(f, activeRules);
-    return { ...f, suspicion_score: score, suspicion_reasons: reasons };
-  });
-  write(STORAGE_KEY, scored);
+export function scoreAll(rules: Rule[] = getRules()): Follower[] {
+  const scored = getFollowers().map((f) => withScore(f, rules));
+  writeFollowers(scored);
   return scored;
 }
 
 // ── Import ──
-export function importFollowers(raw: Record<string, any>[], filename: string): { count: number; batchId: string; skippedWhitelisted: number; deduped: number } {
-  // Drop whitelisted accounts (match by IG pk/id or username) before anything else
-  const whitelist = getWhitelist();
-  const wlIds = new Set(whitelist.map((w) => w.id));
-  const wlUsernames = new Set(whitelist.map((w) => w.username.toLowerCase()));
-  const beforeCount = raw.length;
-  raw = raw.filter((r) => {
-    const id = String(r.pk ?? r.id ?? "");
-    const username = String(r.username || r.user || r.handle || "").toLowerCase();
-    return !(id && wlIds.has(id)) && !(username && wlUsernames.has(username));
-  });
-  const skippedWhitelisted = beforeCount - raw.length;
 
-  const existing = getFollowers();
-  const existingUsernames = new Set(existing.map((f) => f.username.toLowerCase()));
-  const existingIds = new Set(existing.map((f) => f.id));
+export interface ImportResult {
+  count: number;
+  updated: number;
+  batchId: string;
+  skippedWhitelisted: number;
+  invalid: number;
+}
 
-  // Dedupe within the incoming batch + against existing store
-  const seenInBatch = new Set<string>();
-  let deduped = 0;
-  const uniqueRaw: Record<string, any>[] = [];
-  for (const r of raw) {
-    const username = String(r.username || r.user || r.handle || "").toLowerCase();
-    const pk = String(r.pk ?? r.id ?? "");
-    const key = username || pk;
-    if (!key) continue;
-    if (seenInBatch.has(key) || (username && existingUsernames.has(username)) || (pk && existingIds.has(pk))) {
-      deduped++;
-      continue;
-    }
-    seenInBatch.add(key);
-    if (username) existingUsernames.add(username);
-    if (pk) existingIds.add(pk);
-    uniqueRaw.push(r);
-  }
+const DETAIL_ORDER = { name: 0, basic: 1, full: 2 } as const;
 
-  const batchId = uuid();
-  const batch: ImportBatch = { id: batchId, filename, count: uniqueRaw.length, created_at: new Date().toISOString() };
-  const batches = read<ImportBatch[]>(BATCHES_KEY, []);
-  batches.unshift(batch);
-  write(BATCHES_KEY, batches);
-
+/** Adds new people and refreshes ones already saved. Decisions, notes and scans are kept. */
+export function importFollowers(raw: RawRow[], filename: string, seenAt?: string): ImportResult {
   const rules = getRules();
   const now = new Date().toISOString();
+  const seen_at = seenAt ?? now;
+  const batchId = uuid();
+  const list = [...getFollowers()];
+  const byId = new Map(list.map((f, i) => [f.id, i]));
+  const byName = new Map(list.map((f, i) => [f.username.toLowerCase(), i]));
+  const whitelist = getWhitelist();
+  const keptIds = new Set(whitelist.map((w) => w.id));
+  const keptNames = new Set(whitelist.map((w) => w.username.toLowerCase()));
 
-  const mapped: Follower[] = uniqueRaw.map((r) => {
-    const igPk = String(r.pk ?? r.id ?? "");
-    const f: Follower = {
-      // Prefer Instagram pk when available so whitelist/queue can match later
-      id: igPk || uuid(),
-      username: r.username || r.user || r.handle || `user_${Math.random().toString(36).slice(2, 6)}`,
-      full_name: r.full_name || r.name || r.fullName || "",
-      biography: r.biography || r.bio || r.about || "",
-      followers_count: parseInt(r.followers_count ?? r.follower_count ?? r.followers ?? r.followerCount ?? 0),
-      following_count: parseInt(r.following_count ?? r.following ?? r.followingCount ?? 0),
-      posts_count: parseInt(r.posts_count ?? r.media_count ?? r.posts ?? r.mediaCount ?? r.postCount ?? 0),
-      is_private: r.is_private === true || r.isPrivate === true || r.private === true,
-      is_verified: r.is_verified === true || r.isVerified === true || r.verified === true,
-      // has_anonymous_profile_picture=true means Instagram's default silhouette — not a real pic
-      has_profile_pic: r.has_anonymous_profile_picture === true
-        ? false
-        : (r.has_profile_pic === true || r.has_profile_picture === true || r.hasProfilePic === true || !!r.profile_pic_url),
-      profile_pic_url: r.profile_pic_url || r.profilePicUrl || r.avatar || "",
-      account_age_days: r.account_age_days ?? r.accountAgeDays ?? null,
-      external_url: r.external_url ?? r.externalUrl ?? null,
-      is_business: r.is_business === true || r.isBusiness === true || r.business === true,
-      email: r.email ?? null,
-      phone: r.phone ?? r.phone_number ?? null,
-      suspicion_score: 0,
-      suspicion_reasons: [],
-      reviewed: false,
-      approved: null,
-      notes: "",
-      created_at: now,
-      import_batch: batchId,
+  const added: Follower[] = [];
+  const seen = new Set<string>();
+  let updated = 0, skippedWhitelisted = 0, invalid = 0;
+
+  for (const source of raw) {
+    const row = readRow(source);
+    if (!row) { invalid++; continue; }
+    if (seen.has(row.username)) continue;
+    seen.add(row.username);
+
+    const { pk, username, detail, fields } = row;
+    const extra = {
+      ...(row.you_follow !== undefined ? { you_follow: row.you_follow } : {}),
+      ...(row.followed_at !== undefined ? { followed_at: row.followed_at } : {}),
     };
-    const { score, reasons } = scoreFollower(f, rules);
-    f.suspicion_score = score;
-    f.suspicion_reasons = reasons;
-    return f;
-  });
+    const at = (pk ? byId.get(pk) : undefined) ?? byName.get(username);
+    if (at !== undefined) {
+      const old = list[at];
+      // A thinner source never erases what a richer one already told us.
+      const known = detail === "full" ? fields
+        : detail === "basic" ? {
+            full_name: fields.full_name, is_private: fields.is_private, is_verified: fields.is_verified,
+            has_profile_pic: fields.has_profile_pic, profile_pic_url: fields.profile_pic_url,
+          }
+        : {};
+      list[at] = withScore({
+        ...old, ...known, ...extra, username,
+        id: pk || old.id,
+        detail: DETAIL_ORDER[detail] > DETAIL_ORDER[old.detail] ? detail : old.detail,
+        seen_at: old.seen_at && old.seen_at > seen_at ? old.seen_at : seen_at,
+        // They're in a list newer than their removal, so they follow you again.
+        ...(isActive(old) || seen_at < (old.removal?.at ?? old.cross_checked_at ?? "") ? {} : { removal: undefined, cross_check_status: undefined, reviewed: false, approved: null }),
+      }, rules);
+      updated++;
+      continue;
+    }
+    if ((pk && keptIds.has(pk)) || keptNames.has(username)) { skippedWhitelisted++; continue; }
+    added.push(withScore({
+      id: pk || uuid(), username, ...fields, detail, ...extra, seen_at,
+      suspicion_score: 0, suspicion_reasons: [], reviewed: false, approved: null, notes: "",
+      created_at: now, import_batch: batchId,
+    }, rules));
+  }
 
-  write(STORAGE_KEY, [...mapped, ...existing]);
-  return { count: mapped.length, batchId, skippedWhitelisted, deduped };
+  writeFollowers([...added, ...list]);
+  write<ImportBatch[]>(BATCHES_KEY, [{ id: batchId, filename, count: added.length, created_at: now }, ...getBatches()].slice(0, 50));
+  return { count: added.length, updated, batchId, skippedWhitelisted, invalid };
+}
+
+/** Save what a profile scan found. */
+export function applyScans(scans: { username: string; profile?: RawRow; missing?: boolean }[]): number {
+  if (!scans.length) return 0;
+  const rules = getRules();
+  const found = new Map(scans.map((s) => [s.username, s]));
+  let updated = 0;
+  const list = getFollowers().map((f) => {
+    const scan = found.get(f.username.toLowerCase());
+    if (!scan) return f;
+    updated++;
+    if (scan.missing) return { ...f, missing: true };
+    const row = readRow(scan.profile ?? {});
+    if (!row) return f;
+    // A scan is always a full look, even when everything it found is empty.
+    const { email, phone, account_age_days, profile_pic_url, ...fields } = row.fields;
+    return withScore({
+      ...f, ...fields, id: row.pk || f.id, detail: "full", missing: undefined,
+      followers_count: fields.followers_count ?? toNumber(scan.profile?.followers_count),
+      posts_count: fields.posts_count ?? toNumber(scan.profile?.posts_count),
+      profile_pic_url: profile_pic_url || f.profile_pic_url,
+      email: email ?? f.email, phone: phone ?? f.phone, account_age_days: account_age_days ?? f.account_age_days,
+    }, rules);
+  });
+  writeFollowers(list);
+  return updated;
+}
+const toNumber = (v: unknown) => (typeof v === "number" ? v : null);
+
+/** People worth scanning next: not scanned yet, most suspicious first. */
+export function getScanQueue(list: Follower[] = getFollowers()): Follower[] {
+  return list
+    .filter((f) => f.detail !== "full" && !f.missing && f.approved !== false && f.you_follow !== true && isActive(f))
+    .sort((a, b) => b.suspicion_score - a.suspicion_score);
+}
+
+export function applyRemovals(results: { username: string; status: Removal["status"]; at?: string; error?: string }[]): number {
+  if (!results.length) return 0;
+  const now = new Date().toISOString();
+  const found = new Map(results.map((r) => [r.username.toLowerCase(), r]));
+  let updated = 0;
+  const list = getFollowers().map((f) => {
+    const r = found.get(f.username.toLowerCase());
+    if (!r) return f;
+    const at = r.at ?? now;
+    // Old news: they were seen following you after this happened.
+    if (f.seen_at && f.seen_at > at) return f;
+    if (f.removal?.status === r.status && f.removal.at >= at) return f;
+    updated++;
+    return { ...f, removal: { status: r.status, at, ...(r.error ? { error: r.error } : {}) } };
+  });
+  if (updated) writeFollowers(list);
+  return updated;
 }
 
 export function clearAll() {
-  localStorage.removeItem(STORAGE_KEY);
-  localStorage.removeItem(BATCHES_KEY);
+  for (const key of [FOLLOWERS_KEY, BATCHES_KEY, CLEANUP_UNDO_KEY]) {
+    localStorage.removeItem(key);
+    cache.delete(key);
+  }
+  changed();
 }
 
 // ── Rules ──
+
 export function getRules(): Rule[] {
   return read<Rule[]>(RULES_KEY, DEFAULT_RULES);
 }
@@ -294,134 +334,117 @@ export function saveRules(rules: Rule[]) {
 }
 
 export function resetRules() {
-  write(RULES_KEY, DEFAULT_RULES);
-  scoreAll(DEFAULT_RULES);
+  saveRules(DEFAULT_RULES);
 }
 
-// ── Import batches ──
 export function getBatches(): ImportBatch[] {
-  return read<ImportBatch[]>(BATCHES_KEY, []);
+  return read<ImportBatch[]>(BATCHES_KEY, EMPTY_BATCHES);
 }
+const EMPTY_BATCHES: ImportBatch[] = [];
 
 // ── Filters ──
-export function applyFilters(list: Follower[], filters: ReviewFilters): Follower[] {
-  let result = [...list];
-
-  if (filters.search) {
-    const q = filters.search.toLowerCase();
-    result = result.filter((f) => f.username.toLowerCase().includes(q) || f.full_name.toLowerCase().includes(q));
-  }
-
-  if (filters.reviewed === "reviewed") result = result.filter((f) => f.reviewed);
-  if (filters.reviewed === "unreviewed") result = result.filter((f) => !f.reviewed);
-  if (filters.approved === "approved") result = result.filter((f) => f.approved === true);
-  if (filters.approved === "rejected") result = result.filter((f) => f.approved === false);
-  if (filters.isPrivate === "private") result = result.filter((f) => f.is_private);
-  if (filters.isPrivate === "public") result = result.filter((f) => !f.is_private);
-  if (filters.isVerified === "verified") result = result.filter((f) => f.is_verified);
-  if (filters.isVerified === "unverified") result = result.filter((f) => !f.is_verified);
-  if (filters.hasProfilePic === "yes") result = result.filter((f) => f.has_profile_pic);
-  if (filters.hasProfilePic === "no") result = result.filter((f) => !f.has_profile_pic);
-
-  if (filters.minScore > 0) result = result.filter((f) => f.suspicion_score >= filters.minScore);
-  if (filters.maxScore < 100) result = result.filter((f) => f.suspicion_score <= filters.maxScore);
-  if (filters.minFollowers > 0) result = result.filter((f) => f.followers_count >= filters.minFollowers);
-  if (filters.maxFollowers) result = result.filter((f) => f.followers_count <= filters.maxFollowers);
-  if (filters.minFollowing > 0) result = result.filter((f) => f.following_count >= filters.minFollowing);
-  if (filters.maxFollowing) result = result.filter((f) => f.following_count <= filters.maxFollowing);
-  if (filters.minPosts > 0) result = result.filter((f) => f.posts_count >= filters.minPosts);
-  if (filters.maxPosts) result = result.filter((f) => f.posts_count <= filters.maxPosts);
-
-  result.sort((a, b) => {
-    const dir = filters.sortOrder === "asc" ? 1 : -1;
-    switch (filters.sortField) {
-      case "suspicion_score": return (a.suspicion_score - b.suspicion_score) * dir;
-      case "followers_count": return (a.followers_count - b.followers_count) * dir;
-      case "following_count": return (a.following_count - b.following_count) * dir;
-      case "posts_count": return (a.posts_count - b.posts_count) * dir;
-      case "username": return a.username.localeCompare(b.username) * dir;
-      case "created_at": return a.created_at.localeCompare(b.created_at) * dir;
-      default: return (a.suspicion_score - b.suspicion_score) * dir;
-    }
-  });
-
-  return result;
-}
 
 export function getDefaultFilters(): ReviewFilters {
-  return {
-    search: "",
-    sortField: "suspicion_score",
-    sortOrder: "desc",
-    minScore: 0,
-    maxScore: 100,
-    reviewed: "unreviewed",
-    approved: "all",
-    isPrivate: "all",
-    isVerified: "all",
-    hasProfilePic: "all",
-    minFollowers: 0,
-    maxFollowers: 0,
-    minFollowing: 0,
-    maxFollowing: 0,
-    minPosts: 0,
-    maxPosts: 0,
-  };
+  return { search: "", sortField: "suspicion_score", sortOrder: "desc", minScore: 0, maxScore: 100, decision: "undecided" };
 }
 
-// ── Dashboard stats ──
-export function getDashboardStats(list: Follower[]): DashboardStats {
+export function applyFilters(list: Follower[], filters: ReviewFilters): Follower[] {
+  const q = filters.search.trim().replace(/^@/, "").toLowerCase();
+  const matches = (f: Follower) => {
+    if (q && !f.username.toLowerCase().includes(q) && !f.full_name.toLowerCase().includes(q)) return false;
+    if (f.suspicion_score < filters.minScore || f.suspicion_score > filters.maxScore) return false;
+    const active = isActive(f);
+    switch (filters.decision) {
+      case "undecided": return active && f.approved === null;
+      case "remove": return active && f.approved === true;
+      case "keep": return active && f.approved === false;
+      case "removed": return !active;
+      default: return active;
+    }
+  };
+
+  const dir = filters.sortOrder === "asc" ? 1 : -1;
+  const field = filters.sortField;
+  return list.filter(matches).sort((a, b) => {
+    if (field === "username" || field === "created_at") return a[field].localeCompare(b[field]) * dir;
+    const x = a[field], y = b[field];
+    // Unknown counts always go last, whichever way you sort.
+    if (x === null || y === null) return x === y ? 0 : x === null ? 1 : -1;
+    return (x - y) * dir || a.username.localeCompare(b.username);
+  });
+}
+
+// ── Dashboard ──
+
+export function getDashboardStats(all: Follower[]): DashboardStats {
+  const list = all.filter(isActive);
+  const count = (test: (f: Follower) => boolean) => list.filter(test).length;
   return {
     total: list.length,
-    reviewed: list.filter((f) => f.reviewed).length,
-    flagged: list.filter((f) => f.suspicion_score >= 30).length,
-    highRisk: list.filter((f) => f.suspicion_score >= 60).length,
+    reviewed: count((f) => f.approved !== null),
+    flagged: count((f) => f.suspicion_score >= 30),
+    highRisk: count((f) => f.suspicion_score >= 60),
     avgScore: list.length ? Math.round(list.reduce((s, f) => s + f.suspicion_score, 0) / list.length) : 0,
-    privateCount: list.filter((f) => f.is_private).length,
-    verifiedCount: list.filter((f) => f.is_verified).length,
-    zeroPosts: list.filter((f) => f.posts_count === 0).length,
-    noProfilePic: list.filter((f) => !f.has_profile_pic).length,
+    privateCount: count((f) => f.is_private),
+    verifiedCount: count((f) => f.is_verified),
+    zeroPosts: count((f) => f.posts_count === 0),
+    noProfilePic: count((f) => f.detail !== "name" && !f.has_profile_pic),
+    scanned: count((f) => f.detail === "full"),
+    removed: all.filter((f) => f.removal?.status === "removed").length,
+    friends: count((f) => f.you_follow === true),
   };
 }
 
 // ── Export ──
-export function exportCSV(filtered: Follower[]) {
-  const headers = ["username", "full_name", "suspicion_score", "suspicion_reasons", "reviewed", "approved", "notes", "followers_count", "following_count", "posts_count", "is_private", "is_verified", "biography"];
-  const rows = filtered.map((f) =>
-    headers.map((h) => JSON.stringify(String((f as any)[h] ?? ""))).join(",")
-  );
-  return [headers.join(","), ...rows].join("\n");
+
+export function exportCSV(rows: Follower[]) {
+  const headers = ["username", "full_name", "suspicion_score", "suspicion_reasons", "approved", "notes", "followers_count", "following_count", "posts_count", "is_private", "is_verified", "you_follow", "biography"] as const;
+  const cell = (value: unknown) => {
+    let text = Array.isArray(value) ? value.join("; ") : String(value ?? "");
+    // Names and bios are written by strangers. Stop spreadsheets running them as formulas.
+    if (/^[=+\-@\t\r]/.test(text)) text = `'${text}`;
+    return `"${text.replace(/"/g, '""')}"`;
+  };
+  return [headers.join(","), ...rows.map((f) => headers.map((h) => cell(f[h])).join(","))].join("\r\n");
 }
 
-export function exportJSON(filtered: Follower[]) {
-  return JSON.stringify(filtered, null, 2);
+export function exportJSON(rows: Follower[]) {
+  return JSON.stringify(rows, null, 2);
 }
 
-/* ── Whitelist ──
- * Accounts the user decided to keep. They are filtered out of every
- * future import so a "keep" decision only ever has to be made once.
- */
+// ── Whitelist: people you decided to keep ──
 
 export function getWhitelist(): WhitelistEntry[] {
-  return read<WhitelistEntry[]>(WHITELIST_KEY, []);
+  return read<WhitelistEntry[]>(WHITELIST_KEY, EMPTY_WHITELIST);
+}
+const EMPTY_WHITELIST: WhitelistEntry[] = [];
+
+export function isWhitelisted(f: { id: string; username: string }): boolean {
+  const name = f.username.toLowerCase();
+  return getWhitelist().some((w) => w.id === f.id || w.username.toLowerCase() === name);
 }
 
 export function addToWhitelist(entries: { id: string; username: string; full_name?: string; profile_pic_url?: string }[]): WhitelistEntry[] {
-  const list = getWhitelist();
+  const list = [...getWhitelist()];
   const existing = new Set(list.map((w) => w.id));
   const now = new Date().toISOString();
   for (const e of entries) {
     if (existing.has(e.id)) continue;
-    list.push({ id: e.id, username: e.username, full_name: e.full_name || "", profile_pic_url: e.profile_pic_url, added_at: now });
     existing.add(e.id);
+    list.push({ id: e.id, username: e.username, full_name: e.full_name || "", profile_pic_url: e.profile_pic_url, added_at: now });
   }
   write(WHITELIST_KEY, list);
   return list;
 }
 
+/** Also matches by username, because an id can change from a placeholder to the real one. */
 export function removeFromWhitelist(ids: string[]): WhitelistEntry[] {
-  const list = getWhitelist().filter((w) => !ids.includes(w.id));
-  write(WHITELIST_KEY, list);
+  const current = getWhitelist();
+  if (!current.length) return current;
+  const wanted = new Set(ids);
+  const names = new Set(getFollowers().filter((f) => wanted.has(f.id)).map((f) => f.username.toLowerCase()));
+  const list = current.filter((w) => !wanted.has(w.id) && !names.has(w.username.toLowerCase()));
+  if (list.length !== current.length) write(WHITELIST_KEY, list);
   return list;
 }
 
@@ -429,14 +452,7 @@ export function clearWhitelist(): void {
   write(WHITELIST_KEY, []);
 }
 
-export function isWhitelisted(id: string): boolean {
-  return getWhitelist().some((w) => w.id === id);
-}
-
-/* ── Backup & Restore ──
- * Export all app data to a single JSON file for safe keeping.
- * Import it back to restore after clearing browser data or switching devices.
- */
+// ── Backup & restore ──
 
 export interface AppBackup {
   version: 1;
@@ -458,79 +474,39 @@ export function exportBackup(): AppBackup {
   };
 }
 
-/**
- * Restore all data from a backup. Returns a count of restored items.
- * WARNING: This overwrites ALL current data (followers, rules, batches, whitelist).
- */
-export function importBackup(backup: AppBackup): {
-  followers: number;
-  rules: number;
-  batches: number;
-  whitelist: number;
-} {
-  write(STORAGE_KEY, backup.followers || []);
-  write(RULES_KEY, backup.rules || []);
+/** Replaces ALL current data. */
+export function importBackup(backup: AppBackup) {
+  if (!Array.isArray(backup?.followers)) throw new Error("This doesn't look like a backup file.");
+  const rules = Array.isArray(backup.rules) && backup.rules.length ? backup.rules : DEFAULT_RULES;
+  write(RULES_KEY, rules);
   write(BATCHES_KEY, backup.batches || []);
   write(WHITELIST_KEY, backup.whitelist || []);
+  writeFollowers(backup.followers.filter((f) => f && cleanUsername(f.username)).map(upgrade));
+  scoreAll(rules);
   return {
-    followers: (backup.followers || []).length,
-    rules: (backup.rules || []).length,
-    batches: (backup.batches || []).length,
-    whitelist: (backup.whitelist || []).length,
+    followers: getFollowers().length,
+    rules: rules.length,
+    batches: getBatches().length,
+    whitelist: getWhitelist().length,
   };
 }
 
-/* ── Unfollow Queue ── */
+// ── Cross-check ──
 
-export function getUnfollowQueue(): UnfollowEntry[] {
-  return read<UnfollowEntry[]>(UNFOLLOW_QUEUE_KEY, []);
-}
-
-export function saveUnfollowQueue(queue: UnfollowEntry[]): void {
-  write(UNFOLLOW_QUEUE_KEY, queue);
-}
-
-export function clearUnfollowQueue(): void {
-  write(UNFOLLOW_QUEUE_KEY, []);
-}
-
-/* ── Cross-Check ── */
-
-export function batchUpdateCrossCheck(results: { username: string; status: "verified" | "unfollowed" | "error" }[]): number {
-  const list = getFollowers();
-  const now = new Date().toISOString();
+export function batchUpdateCrossCheck(results: { username: string; status: "verified" | "unfollowed" | "error" }[], at = new Date().toISOString()): number {
+  if (!results.length) return 0;
+  const found = new Map(results.map((r) => [r.username.toLowerCase(), r.status]));
   let updated = 0;
-  for (const r of results) {
-    const idx = list.findIndex((f) => f.username.toLowerCase() === r.username.toLowerCase());
-    if (idx !== -1) {
-      list[idx].cross_check_status = r.status;
-      list[idx].cross_checked_at = now;
-      updated++;
-    }
-  }
-  write(STORAGE_KEY, list);
+  const list = getFollowers().map((f) => {
+    const status = found.get(f.username.toLowerCase());
+    if (!status) return f;
+    updated++;
+    return { ...f, cross_check_status: status, cross_checked_at: at, ...(status === "verified" ? { seen_at: at, removal: undefined } : {}) };
+  });
+  writeFollowers(list);
   return updated;
 }
 
 export function clearCrossCheckStatus(): void {
-  const list = getFollowers();
-  for (const f of list) {
-    f.cross_check_status = undefined;
-    f.cross_checked_at = undefined;
-  }
-  write(STORAGE_KEY, list);
-}
-
-/* ── Instagram Cookies ── */
-
-export function getInstagramCookies(): InstagramCookies | null {
-  return read<InstagramCookies | null>(IG_COOKIES_KEY, null);
-}
-
-export function saveInstagramCookies(cookies: InstagramCookies): void {
-  write(IG_COOKIES_KEY, cookies);
-}
-
-export function clearInstagramCookies(): void {
-  write(IG_COOKIES_KEY, null);
+  writeFollowers(getFollowers().map((f) => ({ ...f, cross_check_status: undefined, cross_checked_at: undefined })));
 }

@@ -1,157 +1,63 @@
-/* ── DevTools Console Unfollow Script ──
+/**
+ * A script to paste into the console on instagram.com. It removes the given people
+ * from your followers, one a minute, and stops at the first sign of a limit.
  *
- * Generates a JS snippet the user pastes into Instagram's DevTools console.
- * The script runs INSIDE their browser (where they're already logged in) and
- * unfollows accounts one by one via Instagram's internal API.
- *
- * Usage:
- *   1. Approve accounts in the review queue, then go to the Unfollow page
- *   2. Click "Generate Script" and copy the generated script
- *   3. Go to instagram.com in Chrome/Firefox
- *   4. Open DevTools (F12) → Console tab
- *   5. Paste the script and press Enter
- *   6. Wait — the script logs progress as it runs (can take a while)
- *   7. When done, it copies results to clipboard — paste back in the app
+ * Note: Instagram's "friendships/destroy" is a different action (it unfollows people
+ * YOU follow), so it must never be used here.
  */
+export function generateUnfollowScript(people: { username: string }[], options: { perDay?: number; waitMs?: number } = {}): string {
+  const { perDay = 200, waitMs = 60_000 } = options;
+  return `(async () => {
+  const NAMES = ${JSON.stringify(people.map((p) => p.username.toLowerCase()))};
+  const PER_DAY = ${perDay}, WAIT = ${waitMs};
+  const me = (document.cookie.match(/ds_user_id=(\\d+)/) || [])[1];
+  if (!me) return console.error("Please log in on instagram.com first, then run this again.");
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
-export function generateUnfollowScript(
-  entries: { profileId: string; username: string }[],
-  cycleHours: number = 6
-): string {
-  if (entries.length === 0) {
-    return "// No accounts to unfollow — add some first!";
+  async function ask(path, form) {
+    const csrf = (document.cookie.match(/csrftoken=([^;]+)/) || [])[1] || "";
+    const headers = { "x-ig-app-id": "936619743392459", "x-csrftoken": csrf, "x-requested-with": "XMLHttpRequest" };
+    if (form) headers["content-type"] = "application/x-www-form-urlencoded";
+    const res = await fetch("/api/v1/friendships/" + path, { method: form ? "POST" : "GET", headers, body: form });
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data || data.status === "fail") throw new Error((data && (data.feedback_message || data.message)) || "Instagram answered " + res.status);
+    return data;
+  }
+  // Only an exact name in your own follower list counts.
+  async function find(name) {
+    const data = await ask(me + "/followers/?count=50&search_surface=follow_list_page&query=" + encodeURIComponent(name));
+    return (data.users || []).find((u) => u.username.toLowerCase() === name) || null;
   }
 
-  const entriesJson = JSON.stringify(entries);
+  // What this browser already did, so running it again continues.
+  const KEY = "ifr_console_removed";
+  const done = JSON.parse(localStorage.getItem(KEY) || "{}");
+  const today = new Date().toDateString();
+  const removedToday = () => Object.values(done).filter((d) => d === today).length;
+  const todo = NAMES.filter((n) => !(n in done));
+  if (!todo.length) return console.log("Everyone on this list is already done.");
+  if (!confirm("Remove " + todo.length + " followers, one a minute and at most " + PER_DAY + " a day? This can't be undone. Keep this tab open.")) return console.log("Cancelled.");
 
-  return `(async function unfollowIG() {
-  const APP_ID = "936619743392459";
-  const ENTRIES = ${entriesJson};
-  const CYCLE_MS = ${cycleHours * 60 * 60 * 1000};
-  const RESULTS = [];
-
-  function csrf() {
-    const m = document.cookie.match(/csrftoken=([^;]+)/);
-    return m ? m[1] : "";
-  }
-
-  console.log("");
-  console.log("========================================");
-  console.log("🚀 INSTAGRAM UNFOLLOWER");
-  console.log("Targets: " + ENTRIES.length + " accounts");
-  console.log("Cycle window: " + ${cycleHours} + " hours");
-  console.log("========================================");
-  console.log("");
-
-  // Calculate per-unfollow delay to spread across the cycle window
-  const avgInterval = CYCLE_MS / ENTRIES.length;
-  const baseWait = Math.max(5000, Math.floor(avgInterval * 0.7));
-  const jitterRange = Math.max(1000, Math.floor(avgInterval * 0.6));
-  const estMinutes = Math.round((ENTRIES.length * (baseWait + jitterRange / 2)) / 60000);
-
-  console.log("⏱ Estimated time: ~" + estMinutes + " minutes");
-  console.log("   Delay between unfollows: " + Math.round(baseWait / 1000) + "–" + Math.round((baseWait + jitterRange) / 1000) + " seconds");
-  console.log("");
-
-  // Confirm with user
-  if (!confirm("Unfollow " + ENTRIES.length + " accounts? This will take ~" + estMinutes + " minutes.\\n\\nThe script will run in this tab — you can leave it open in the background.")) {
-    console.log("❌ Cancelled by user");
-    return;
-  }
-
-  // Grab viewer ID from the ds_user_id cookie once
-  const VIEWER_ID = (document.cookie.match(/ds_user_id=(\\d+)/) || [])[1] || "";
-
-  for (let i = 0; i < ENTRIES.length; i++) {
-    const entry = ENTRIES[i];
-    const progress = "[" + (i + 1) + "/" + ENTRIES.length + "]";
-
-    // Update page title so user can see progress in the tab
-    document.title = "Unfollow " + (i + 1) + "/" + ENTRIES.length + " — Instagram";
-
-    // Random delay
-    const delay = baseWait + Math.floor(Math.random() * jitterRange);
-    if (i > 0) {
-      const secs = Math.round(delay / 1000);
-      const eta = new Date(Date.now() + (ENTRIES.length - i) * delay).toLocaleTimeString();
-      console.log(progress + " ⏳ Waiting " + secs + "s (ETA: " + eta + ")...");
-      await new Promise(r => setTimeout(r, delay));
-    }
-
-    // Unfollow — Instagram's API requires user_id, _csrftoken, and _uid in the body
-    try {
-      const token = csrf();
-      const url = "https://i.instagram.com/api/v1/friendships/destroy/" + entry.profileId + "/";
-      const body = new URLSearchParams({
-        user_id: String(entry.profileId),
-        _csrftoken: token,
-        _uid: VIEWER_ID,
-      }).toString();
-      const res = await fetch(url, {
-        method: "POST",
-        credentials: "include",
-        headers: {
-          "x-ig-app-id": APP_ID,
-          "x-csrftoken": token,
-          "content-type": "application/x-www-form-urlencoded",
-          "x-requested-with": "XMLHttpRequest",
-          "referer": "https://www.instagram.com/",
-          "origin": "https://www.instagram.com"
-        },
-        body: body
-      });
-      const data = await res.json();
-
-      if (res.ok && data.status === "ok") {
-        RESULTS.push({ userId: entry.profileId, username: entry.username, success: true });
-        console.log(progress + " ✅ @" + entry.username + " — unfollowed");
-      } else {
-        // Check for rate limiting
-        const errMsg = data.message || data.error_type || "HTTP " + res.status;
-        RESULTS.push({ userId: entry.profileId, username: entry.username, success: false, error: errMsg });
-        console.warn(progress + " ❌ @" + entry.username + " — " + errMsg);
-
-        // If rate limited, wait longer
-        if (res.status === 429 || res.status === 400 || errMsg.includes("rate") || errMsg.includes("spam")) {
-          const wait = 120000 + Math.random() * 60000;
-          console.warn("   ⏸ Rate limited — pausing " + Math.round(wait / 1000) + "s...");
-          await new Promise(r => setTimeout(r, wait));
-        }
-      }
-    } catch (e) {
-      RESULTS.push({ userId: entry.profileId, username: entry.username, success: false, error: String(e) });
-      console.error(progress + " ❌ @" + entry.username + " — " + String(e));
-    }
-  }
-
-  document.title = "Unfollow Complete — Instagram";
-
-  // Summary
-  const succeeded = RESULTS.filter(r => r.success).length;
-  const failed = RESULTS.filter(r => !r.success).length;
-  console.log("");
-  console.log("========================================");
-  console.log("🎉 UNFOLLOW CYCLE COMPLETE!");
-  console.log("   ✅ " + succeeded + " unfollowed");
-  console.log("   ❌ " + failed + " failed");
-  console.log("========================================");
-
-  // Copy results to clipboard
-  const output = JSON.stringify({ results: RESULTS, completedAt: new Date().toISOString(), succeeded, failed });
+  let removed = 0, gone = 0;
   try {
-    await navigator.clipboard.writeText(output);
-    console.log("📋 Results copied to clipboard! Paste them back in the app.");
-  } catch {
-    console.warn("⚠️ Clipboard copy failed. Copy this JSON manually:");
-    console.log(output);
+    for (let i = 0; i < todo.length; i++) {
+      if (removedToday() >= PER_DAY) { console.log("That's today's limit. Paste the script again tomorrow to continue."); break; }
+      const name = todo[i], at = "[" + (i + 1) + "/" + todo.length + "] @" + name;
+      const person = await find(name);
+      if (!person) { gone++; console.log(at + " isn't following you"); await wait(WAIT / 20); continue; }
+      const id = String(person.pk_id || person.pk);
+      await ask("remove_follower/" + id + "/", "user_id=" + id);
+      await wait(WAIT / 40);
+      if (await find(name)) throw new Error("Instagram said yes, but @" + name + " still follows you.");
+      done[name] = today;
+      localStorage.setItem(KEY, JSON.stringify(done));
+      removed++;
+      console.log(at + " removed");
+      if (i < todo.length - 1) await wait(WAIT * (0.65 + Math.random() * 0.7));
+    }
+  } catch (err) {
+    console.error("Stopped: " + err.message + " Wait at least 24 hours before trying again. Pasting the script again continues from here.");
   }
-  console.log("");
+  console.log("Finished: " + removed + " removed, " + gone + " weren't following you.");
 })();`;
 }
-
-/* ── Old Playwright-based API kept as reference ──
- * The console script above replaces the server-side approach that required
- * cookie injection into a headless Chromium browser. That approach was
- * unreliable because Instagram's anti-bot detection flags headless browsers.
- * Running the script in the user's real browser session is much more reliable.
- */

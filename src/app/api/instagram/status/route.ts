@@ -1,13 +1,8 @@
-import { NextResponse } from "next/server"
+import { getJob } from "@/lib/jobs";
 
-/* ── GET /api/instagram/status ──
- * Simple health check — no browser profile needed anymore
- * since we fetch through the DevTools console method.
- */
+export const dynamic = "force-dynamic";
+
+/** GET: which job is running, if any. */
 export async function GET() {
-  return NextResponse.json({
-    ok: true,
-    method: "console-script",
-    note: "Open Instagram in your browser, run the script from /connect, then paste the JSON here.",
-  })
+  return Response.json({ job: getJob() });
 }

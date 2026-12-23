@@ -1,10 +1,17 @@
 {
   "manifest_version": 3,
-  "name": "Insta Follower Review",
-  "version": "1.0.0",
-  "description": "Fetch followers/following and unfollow accounts directly from Instagram — no copy/paste needed.",
-  "permissions": ["storage", "downloads", "scripting", "activeTab"],
-  "host_permissions": ["https://www.instagram.com/*", "https://i.instagram.com/*"],
+  "name": "Instagram Follower Remover",
+  "version": "1.1.0",
+  "description": "Saves your follower list and removes the followers you choose, in your own Instagram tab.",
+  "permissions": [
+    "storage",
+    "downloads",
+    "scripting",
+    "activeTab"
+  ],
+  "host_permissions": [
+    "https://www.instagram.com/*"
+  ],
   "action": {
     "default_popup": "popup.html",
     "default_icon": {
@@ -15,8 +22,12 @@
   },
   "content_scripts": [
     {
-      "matches": ["https://www.instagram.com/*"],
-      "js": ["content.js"],
+      "matches": [
+        "https://www.instagram.com/*"
+      ],
+      "js": [
+        "content.js"
+      ],
       "run_at": "document_idle"
     }
   ]

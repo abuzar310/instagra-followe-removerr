@@ -5,14 +5,29 @@ export interface AiAnalysis {
   analyzed_at: string;
 }
 
+/**
+ * How much we actually know about a follower:
+ *   name  : only the username (Instagram's own data export)
+ *   basic : plus name, photo, private, verified (Instagram's follower list)
+ *   full  : plus post/follower/following counts and bio (after a profile scan)
+ */
+export type DetailLevel = "name" | "basic" | "full";
+
+export interface Removal {
+  status: "removed" | "gone" | "failed";
+  at: string;
+  error?: string;
+}
+
 export interface Follower {
   id: string;
   username: string;
   full_name: string;
   biography: string;
-  followers_count: number;
-  following_count: number;
-  posts_count: number;
+  /** null = not known. Never store 0 for "unknown": the rules would read it as a real zero. */
+  followers_count: number | null;
+  following_count: number | null;
+  posts_count: number | null;
   is_private: boolean;
   is_verified: boolean;
   has_profile_pic: boolean;
@@ -22,15 +37,27 @@ export interface Follower {
   is_business: boolean;
   email: string | null;
   phone: string | null;
+  detail: DetailLevel;
+  /** You follow them too. undefined = not checked. */
+  you_follow?: boolean;
+  /** When they followed you (only Instagram's own data export has this). */
+  followed_at?: string | null;
+  /** Last time we saw them in your follower list. */
+  seen_at?: string;
+  /** Profile scan found that this account no longer exists. */
+  missing?: boolean;
 
   // computed
   suspicion_score: number;
   suspicion_reasons: string[];
   reviewed: boolean;
+  /** true = remove, false = keep, null = undecided */
   approved: boolean | null;
   notes: string;
   created_at: string;
   import_batch: string;
+
+  removal?: Removal;
 
   // AI analysis result (optional)
   ai_analysis?: AiAnalysis | null;
@@ -65,7 +92,6 @@ export type RuleField =
   | "is_business"
   | "followers_following_ratio"
   | "username_digit_count"
-  // 🆕 Fake detection fields
   | "is_default_profile_pic"
   | "is_all_digits_username"
   | "is_username_gibberish"
@@ -93,62 +119,12 @@ export interface ReviewFilters {
   sortOrder: SortOrder;
   minScore: number;
   maxScore: number;
-  reviewed: "all" | "reviewed" | "unreviewed";
-  approved: "all" | "approved" | "rejected";
-  isPrivate: "all" | "private" | "public";
-  isVerified: "all" | "verified" | "unverified";
-  hasProfilePic: "all" | "yes" | "no";
-  minFollowers: number;
-  maxFollowers: number;
-  minFollowing: number;
-  maxFollowing: number;
-  minPosts: number;
-  maxPosts: number;
-}
-
-/* ── Instagram Session ── */
-
-export interface InstagramCookies {
-  sessionid: string
-  csrftoken: string
-  ds_user_id: string
-  rur?: string
-}
-
-export type UnfollowStatus = "queued" | "processing" | "done" | "error"
-
-export interface UnfollowEntry {
-  profileId: string
-  username: string
-  fullName: string
-  status: UnfollowStatus
-  error?: string
-  unfollowedAt?: string
-}
-
-export interface SchedulerState {
-  isRunning: boolean
-  isPaused: boolean
-  cycleWindowMs: number
-  entries: UnfollowEntry[]
-  startTime: string | null
-  estimatedEndTime: string | null
-  completedCount: number
-  totalCount: number
-  nextAt: string | null
-}
-
-export interface FetchProgress {
-  phase: "followers" | "following" | "analyzing" | "done" | "error"
-  followersFetched: number
-  followingFetched: number
-  totalFollowers: number
-  totalFollowing: number
-  error?: string
+  /** What was decided about them. "removed" shows people who no longer follow you. */
+  decision: "undecided" | "all" | "remove" | "keep" | "removed";
 }
 
 export interface WhitelistEntry {
-  id: string;          // Instagram pk — stable across fetches
+  id: string; // Instagram id, stable across renames
   username: string;
   full_name: string;
   profile_pic_url?: string;
@@ -163,6 +139,10 @@ export interface DashboardStats {
   avgScore: number;
   privateCount: number;
   verifiedCount: number;
+  /** Known to have no posts (only counts scanned profiles). */
   zeroPosts: number;
   noProfilePic: number;
+  scanned: number;
+  removed: number;
+  friends: number;
 }

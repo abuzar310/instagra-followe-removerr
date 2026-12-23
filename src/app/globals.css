@@ -12,7 +12,7 @@
   --color-success: #22c55e;
   --color-text-primary: #fafafa;
   --color-text-secondary: #a1a1aa;
-  --color-text-muted: #52525b;
+  --color-text-muted: #8b8b94;
   --font-sans: system-ui, -apple-system, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, monospace;
 }
@@ -20,6 +20,10 @@
 * {
   scrollbar-width: thin;
   scrollbar-color: #27272a transparent;
+}
+
+html {
+  color-scheme: dark;
 }
 
 body {
@@ -57,7 +61,7 @@ body {
 }
 
 .input::placeholder {
-  color: #52525b;
+  color: #8b8b94;
 }
 
 .select {
@@ -91,6 +95,15 @@ body {
 
 .btn:active {
   transform: scale(0.97);
+}
+
+.btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.btn-icon {
+  padding: 7px 9px;
 }
 
 .btn-primary {
@@ -151,7 +164,7 @@ body {
   border: 1px solid #27272a;
   font-family: var(--font-mono);
   font-size: 11px;
-  color: #52525b;
+  color: #8b8b94;
 }
 
 @media (max-width: 639px) {

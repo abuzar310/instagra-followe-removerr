@@ -1,265 +1,113 @@
-/* ── Popup Script ── */
-let activeTab = "fetch";
-let unfollowRunning = false;
-let stopUnfollow = false;
+/* The popup only shows what the Instagram tab is doing. Closing it stops nothing. */
 
-/* Make sure the content script is alive in the tab. If the tab was opened
- * before the extension was installed/updated, the script isn't there yet —
- * that's the "Receiving end does not exist" error. Inject it on demand. */
-async function ensureContentScript(tabId) {
-  try {
-    const pong = await chrome.tabs.sendMessage(tabId, { action: "ping" });
-    if (pong?.pong) return;
-  } catch {}
-  await chrome.scripting.executeScript({ target: { tabId }, files: ["content.js"] });
-  await new Promise(r => setTimeout(r, 150));
+const $ = (id) => document.getElementById(id);
+let tabId = null;
+let saved = false;
+
+for (const tab of document.querySelectorAll(".tab")) tab.addEventListener("click", () => showTab(tab.dataset.tab));
+
+function showTab(name) {
+  for (const tab of document.querySelectorAll(".tab")) tab.classList.toggle("active", tab.dataset.tab === name);
+  $("tabFetch").classList.toggle("hidden", name !== "fetch");
+  $("tabUnfollow").classList.toggle("hidden", name !== "unfollow");
 }
 
-// ── Tab switching ──
-document.querySelectorAll(".tab").forEach((tab) => {
-  tab.addEventListener("click", () => {
-    document.querySelectorAll(".tab").forEach((t) => t.classList.remove("active"));
-    tab.classList.add("active");
-    activeTab = tab.dataset.tab;
-    document.getElementById("tabFetch").classList.toggle("hidden", activeTab !== "fetch");
-    document.getElementById("tabUnfollow").classList.toggle("hidden", activeTab !== "unfollow");
-  });
+function setStatus(id, type, text) {
+  $(id).className = text ? `status ${type}` : "hidden";
+  $(id).textContent = text;
+}
+
+const send = (msg) => chrome.tabs.sendMessage(tabId, msg);
+
+async function connect() {
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  if (!tab?.url?.startsWith("https://www.instagram.com/")) {
+    return setStatus("fetchStatus", "info", "Open www.instagram.com and log in, then open this again.");
+  }
+  tabId = tab.id;
+  try {
+    let state = await send({ action: "status" }).catch(() => null);
+    if (!state) {
+      // The tab was open before the extension was installed.
+      await chrome.scripting.executeScript({ target: { tabId }, files: ["content.js"] });
+      state = await send({ action: "status" });
+    }
+    if (!state.loggedIn) return setStatus("fetchStatus", "warn", "Log in to Instagram in this tab first.");
+    saved = state.job.kind === "load" && !state.job.running;
+    draw(state.job);
+    if (state.job.kind === "remove") showTab("unfollow");
+  } catch {
+    setStatus("fetchStatus", "err", "Can't reach the page. Reload the Instagram tab and open this again.");
+  }
+}
+
+function readNames() {
+  try {
+    const list = JSON.parse($("queueInput").value);
+    const names = (Array.isArray(list) ? list : list.accounts).map((e) => String(e?.username ?? e).trim().replace(/^@/, "").toLowerCase());
+    return [...new Set(names)].filter((n) => /^[a-z0-9._]{1,30}$/.test(n));
+  } catch {
+    return [];
+  }
+}
+
+function draw(job) {
+  const busy = job.running;
+  $("btnFetch").disabled = busy;
+  $("btnUnfollow").disabled = busy || !readNames().length;
+  $("btnStopFetch").disabled = !(busy && job.kind === "load");
+  $("btnStopUnfollow").disabled = !(busy && job.kind === "remove");
+
+  if (job.kind === "load") {
+    $("fetchProgress").classList.remove("hidden");
+    $("followerCount").textContent = (job.counts.followers || 0).toLocaleString();
+    $("followingCount").textContent = (job.counts.following || 0).toLocaleString();
+    if (busy) setStatus("fetchStatus", "info", job.stop ? "Stopping..." : "Loading. Keep the Instagram tab open.");
+    else if (job.error) setStatus("fetchStatus", "err", job.error);
+    else setStatus("fetchStatus", "ok", "Done. Import the saved file in the app.");
+    if (!busy && job.hasData && !saved) {
+      saved = true;
+      saveFile();
+    }
+  }
+
+  if (job.kind === "remove") {
+    $("unfollowProgress").classList.remove("hidden");
+    $("unfollowProgressText").textContent = `${job.current} / ${job.total}`;
+    $("unfollowDoneCount").textContent = job.removed;
+    $("unfollowProgressFill").style.width = `${job.total ? Math.round((job.current / job.total) * 100) : 0}%`;
+    if (busy) setStatus("unfollowStatus", "info", job.stop ? "Stopping..." : "Removing. Keep the Instagram tab open.");
+    else if (job.error) setStatus("unfollowStatus", "err", `Stopped. ${job.error}`);
+    else setStatus("unfollowStatus", "ok", `${job.removed} removed, ${job.gone} weren't following you.`);
+    $("unfollowLog").replaceChildren(...job.log.map(({ text, type }) => Object.assign(document.createElement("div"), { className: type, textContent: text })));
+    $("unfollowLog").scrollTop = $("unfollowLog").scrollHeight;
+  }
+}
+
+async function saveFile() {
+  const data = await send({ action: "data" });
+  if (!data?.followers?.length) return;
+  const url = URL.createObjectURL(new Blob([JSON.stringify(data)], { type: "application/json" }));
+  await chrome.downloads.download({ url, filename: "instagram-followers.json", saveAs: true }).catch(() => { saved = false; });
+}
+
+async function start(msg, statusId) {
+  saved = false;
+  const answer = await send(msg).catch(() => ({ error: "Reload the Instagram tab and try again." }));
+  if (answer.error) setStatus(statusId, "err", answer.error);
+}
+
+$("btnFetch").addEventListener("click", () => start({ action: "load" }, "fetchStatus"));
+$("btnUnfollow").addEventListener("click", () => {
+  const names = readNames();
+  if (confirm(`Remove ${names.length} followers? This can't be undone.`)) start({ action: "remove", names }, "unfollowStatus");
+});
+$("btnStopFetch").addEventListener("click", () => send({ action: "stop" }));
+$("btnStopUnfollow").addEventListener("click", () => send({ action: "stop" }));
+$("queueInput").addEventListener("input", () => { $("btnUnfollow").disabled = !readNames().length || !$("btnStopUnfollow").disabled; });
+
+chrome.runtime.onMessage.addListener((msg, sender) => {
+  if (msg.type === "status" && sender.tab?.id === tabId) draw(msg.job);
 });
 
-// ── Check login state on open ──
-checkLogin();
-
-async function checkLogin() {
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (!tab?.url?.includes("instagram.com")) {
-    setStatus("fetchStatus", "info", "Open instagram.com and log in to use this extension.");
-    return;
-  }
-  try {
-    await ensureContentScript(tab.id);
-    const resp = await chrome.tabs.sendMessage(tab.id, { action: "checkLogin" });
-    if (resp?.loggedIn) {
-      document.getElementById("userInfo").textContent = `@${resp.username}`;
-      document.getElementById("btnFetch").disabled = false;
-    } else {
-      setStatus("fetchStatus", "warn", "Not logged into Instagram. Log in and try again.");
-    }
-  } catch {
-    setStatus("fetchStatus", "err", "Cannot reach the page. Reload the instagram.com tab (F5) and reopen this popup.");
-  }
-}
-
-// ── Fetch Tab ──
-document.getElementById("btnFetch").addEventListener("click", startFetch);
-
-async function startFetch() {
-  const btn = document.getElementById("btnFetch");
-  btn.disabled = true;
-  btn.textContent = "⏳ Fetching...";
-
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (!tab?.id) return;
-
-  // Show progress UI
-  document.getElementById("fetchStatus").classList.remove("hidden");
-  document.getElementById("fetchProgress").classList.remove("hidden");
-  setStatus("fetchStatus", "info", "Fetching followers...");
-
-  // Listen for progress updates from content script
-  const progressListener = (msg) => {
-    if (msg.type === "rateLimited") {
-      const s = msg.waitSeconds;
-      const m = Math.floor(s / 60);
-      const secs = s % 60;
-      const timeStr = m > 0 ? `${m}m ${secs}s` : `${secs}s`;
-      setStatus("fetchStatus", "warn", `⏳ Instagram rate limited (attempt ${msg.attempt}/${msg.maxAttempts}). Waiting ${timeStr}...`);
-    } else if (msg.type === "progress") {
-      if (msg.kind === "followers") {
-        document.getElementById("followerCount").textContent = msg.count.toLocaleString();
-      } else if (msg.kind === "following") {
-        document.getElementById("followingCount").textContent = msg.count.toLocaleString();
-      }
-      // Update progress bar — rough estimate: followers first, then following (50% each)
-      const fc = parseInt(document.getElementById("followerCount").textContent.replace(/,/g, ""));
-      const fwc = parseInt(document.getElementById("followingCount").textContent.replace(/,/g, ""));
-      const total = fc + fwc;
-      const max = 50000; // upper bound
-      const pct = Math.min(100, Math.round((total / max) * 100));
-      document.getElementById("fetchProgressFill").style.width = pct + "%";
-    }
-  };
-  chrome.runtime.onMessage.addListener(progressListener);
-
-  try {
-    await ensureContentScript(tab.id);
-    // First get userId
-    const loginResp = await chrome.tabs.sendMessage(tab.id, { action: "checkLogin" });
-    if (!loginResp?.loggedIn) throw new Error("Not logged in");
-
-    // Fetch data
-    const resp = await chrome.tabs.sendMessage(tab.id, { action: "fetchData", userId: loginResp.userId });
-    if (!resp.success) throw new Error(resp.error);
-
-    // Download as JSON
-    const blob = new Blob([JSON.stringify(resp.data, null, 2)], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    await chrome.downloads.download({
-      url,
-      filename: `instagram-data-${loginResp.username || "me"}.json`,
-      saveAs: true,
-    });
-    URL.revokeObjectURL(url);
-
-    setStatus("fetchStatus", "ok", `✅ Done! ${resp.data.followersCount} followers, ${resp.data.followingCount} following downloaded. Import the JSON file in the app.`);
-    document.getElementById("fetchProgressFill").style.width = "100%";
-  } catch (e) {
-    setStatus("fetchStatus", "err", "❌ " + friendlyError(e));
-  } finally {
-    chrome.runtime.onMessage.removeListener(progressListener);
-    btn.disabled = false;
-    btn.textContent = "🔍 Start Fetch";
-  }
-}
-
-// ── Unfollow Tab ──
-document.getElementById("queueInput").addEventListener("input", () => {
-  const val = document.getElementById("queueInput").value.trim();
-  document.getElementById("btnUnfollow").disabled = !val;
-});
-
-document.getElementById("btnUnfollow").addEventListener("click", startUnfollow);
-document.getElementById("btnStopUnfollow").addEventListener("click", stopUnfollowAction);
-
-function addLog(msg, type = "info") {
-  const log = document.getElementById("unfollowLog");
-  const line = document.createElement("div");
-  line.className = type;
-  line.textContent = `[${new Date().toLocaleTimeString()}] ${msg}`;
-  log.appendChild(line);
-  log.scrollTop = log.scrollHeight;
-}
-
-async function startUnfollow() {
-  const input = document.getElementById("queueInput").value.trim();
-  let entries;
-  try {
-    entries = JSON.parse(input);
-    if (!Array.isArray(entries)) throw new Error("Not an array");
-  } catch {
-    addLog("Invalid JSON — paste the queue from the app", "error");
-    return;
-  }
-
-  if (entries.length === 0) {
-    addLog("Queue is empty", "error");
-    return;
-  }
-
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (!tab?.id) return;
-
-  unfollowRunning = true;
-  stopUnfollow = false;
-  document.getElementById("btnUnfollow").disabled = true;
-  document.getElementById("btnStopUnfollow").disabled = false;
-  document.getElementById("unfollowStatus").classList.remove("hidden");
-  document.getElementById("unfollowProgress").classList.remove("hidden");
-  document.getElementById("unfollowLog").innerHTML = "";
-  document.getElementById("unfollowProgressText").textContent = `0 / ${entries.length}`;
-  document.getElementById("unfollowDoneCount").textContent = "0";
-  document.getElementById("unfollowProgressFill").style.width = "0%";
-  setStatus("unfollowStatus", "info", `Unfollowing ${entries.length} accounts over ~6 hours...`);
-
-  addLog(`Starting unfollow for ${entries.length} accounts...`, "info");
-
-  // Listen for progress updates
-  const progressListener = (msg) => {
-    if (msg.type === "unfollow_progress") {
-      document.getElementById("unfollowProgressText").textContent = `${msg.current} / ${msg.total}`;
-      const pct = Math.round((msg.current / msg.total) * 100);
-      document.getElementById("unfollowProgressFill").style.width = pct + "%";
-      document.getElementById("unfollowDoneCount").textContent = msg.success
-        ? parseInt(document.getElementById("unfollowDoneCount").textContent) + 0 // counted at end
-        : parseInt(document.getElementById("unfollowDoneCount").textContent);
-      const icon = msg.success ? "✅" : "❌";
-      const detail = msg.success ? "" : ` — ${msg.error}`;
-      addLog(`${icon} @${msg.username}${detail}`, msg.success ? "success" : "error");
-    }
-  };
-  chrome.runtime.onMessage.addListener(progressListener);
-
-  try {
-    await ensureContentScript(tab.id);
-    const resp = await chrome.tabs.sendMessage(tab.id, {
-      action: "unfollow",
-      entries,
-      cycleHours: 6,
-    });
-
-    if (!resp) {
-      addLog("No response from page — refresh instagram.com and try again", "error");
-      return;
-    }
-
-    document.getElementById("unfollowDoneCount").textContent = resp.succeeded;
-    document.getElementById("unfollowProgressFill").style.width = "100%";
-
-    addLog(`✅ Complete: ${resp.succeeded} unfollowed, ${resp.failed} failed`, "info");
-
-    // Download results
-    const blob = new Blob([JSON.stringify(resultsPayload(resp), null, 2)], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    await chrome.downloads.download({
-      url,
-      filename: `unfollow-results.json`,
-      saveAs: true,
-    });
-    URL.revokeObjectURL(url);
-
-    setStatus("unfollowStatus", "ok", `✅ ${resp.succeeded} unfollowed, ${resp.failed} failed. Import the results in the app.`);
-  } catch (e) {
-    addLog("Error: " + friendlyError(e), "error");
-    setStatus("unfollowStatus", "err", "❌ " + friendlyError(e));
-  } finally {
-    chrome.runtime.onMessage.removeListener(progressListener);
-    unfollowRunning = false;
-    document.getElementById("btnUnfollow").disabled = false;
-    document.getElementById("btnStopUnfollow").disabled = true;
-  }
-}
-
-function resultsPayload(resp) {
-  return {
-    results: resp.results || [],
-    completedAt: new Date().toISOString(),
-    succeeded: resp.succeeded || 0,
-    failed: resp.failed || 0,
-  };
-}
-
-function stopUnfollowAction() {
-  stopUnfollow = true;
-  addLog("Stopping after current operation...", "warn");
-  document.getElementById("btnStopUnfollow").disabled = true;
-}
-
-// ── Helpers ──
-function friendlyError(e) {
-  const msg = e instanceof Error ? e.message : String(e);
-  if (msg.includes("Receiving end does not exist") || msg.includes("Could not establish connection")) {
-    return "Page connection lost. Reload the instagram.com tab (F5) and try again.";
-  }
-  return msg;
-}
-
-function setStatus(id, type, msg) {
-  const el = document.getElementById(id);
-  el.className = `status ${type}`;
-  el.textContent = msg;
-  el.classList.remove("hidden");
-}
-
-async function getActiveTab() {
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  return tab;
-}
+connect();

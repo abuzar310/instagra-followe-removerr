@@ -1,251 +1,126 @@
-/* ── Content Script: runs on instagram.com ──
- * Handles fetch and unfollow operations via Instagram's internal API.
- * Communicates with the popup via chrome.runtime.sendMessage.
- */
+/* Runs on instagram.com. The popup asks, this does the work in your logged-in tab. */
 
-if (window.__ifrContentLoaded) {
-  // Already injected (popup re-injects on demand) — don't register twice.
-} else {
-window.__ifrContentLoaded = true;
+if (!window.__ifrLoaded) {
+  window.__ifrLoaded = true;
 
-const APP_ID = "936619743392459";
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  const cookie = (name) => (document.cookie.match(new RegExp(`(?:^|; )${name}=([^;]+)`)) || [])[1] || "";
 
-function csrf() {
-  const m = document.cookie.match(/csrftoken=([^;]+)/);
-  return m ? m[1] : "";
-}
+  /* The popup can be closed and opened again, so what's happening is kept here. */
+  const job = { kind: null, running: false, stop: false, current: 0, total: 0, removed: 0, gone: 0, counts: {}, log: [], error: "", data: null };
 
-// ── Get current user ID ──
-async function getUserId() {
-  // Method 1: ds_user_id cookie — set for every logged-in session, zero API
-  // calls so it can never be rate limited.
-  const cookieMatch = document.cookie.match(/ds_user_id=(\d+)/);
-  if (cookieMatch) return cookieMatch[1];
+  function note(text, type = "info") {
+    job.log = [...job.log.slice(-200), { text, type }];
+    update();
+  }
+  function update() {
+    // Fails when the popup is closed. That's fine: it asks for the status when it opens.
+    chrome.runtime.sendMessage({ type: "status", job: summary() }).catch(() => {});
+  }
+  const summary = () => ({ ...job, data: undefined, hasData: Boolean(job.data) });
 
-  // Method 2: HTML patterns anywhere in the page
-  const html = document.documentElement.innerHTML;
-  const patterns = [
-    /"user_id":"(\d+)"/,
-    /"pk":(\d+)/,
-    /"viewerId":"(\d+)"/,
-  ];
-  for (const p of patterns) {
-    const m = html.match(p);
-    if (m) return m[1];
+  class Limited extends Error {}
+
+  async function ask(path, form) {
+    const headers = { "x-ig-app-id": "936619743392459", "x-csrftoken": cookie("csrftoken"), "x-requested-with": "XMLHttpRequest" };
+    if (form) headers["content-type"] = "application/x-www-form-urlencoded";
+    const res = await fetch(`/api/v1/friendships/${path}`, { method: form ? "POST" : "GET", headers, body: form });
+    const data = await res.json().catch(() => null);
+    if (res.ok && data && data.status !== "fail") return data;
+    throw new Limited(data?.feedback_message || data?.message || `Instagram answered ${res.status}.`);
   }
 
-  // Method 3: Parse script tags — find "viewer" then look for "id" nearby
-  try {
-    const scripts = document.querySelectorAll('script');
-    for (const script of scripts) {
-      const text = script.textContent || '';
-      const viewerStart = text.search(/"viewer"\s*:\s*\{/);
-      if (viewerStart === -1) continue;
-      const afterViewer = text.slice(viewerStart, viewerStart + 5000);
-      const idMatch = afterViewer.match(/"id"\s*:\s*"(\d+)"/);
-      if (idMatch) return idMatch[1];
-    }
-  } catch {}
-
-  // Method 4 (last resort): Instagram API — only reached if cookies are
-  // blocked and the page markup changed. Subject to rate limits.
-  try {
-    const r = await fetch("https://www.instagram.com/api/v1/users/web_profile_info/", {
-      headers: { "x-ig-app-id": APP_ID, "x-csrftoken": csrf() },
-    });
-    const d = await r.json();
-    if (d.data?.user?.id) return d.data.user.id;
-  } catch {}
-
-  throw new Error("Could not determine your user ID. Make sure you're logged in.");
-}
-
-// ── Message handler ──
-chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-  switch (msg.action) {
-    case "ping":
-      sendResponse({ pong: true });
-      return false;
-    case "checkLogin":
-      handleCheckLogin(sendResponse);
-      return true;
-    case "fetchData":
-      handleFetchData(msg, sendResponse);
-      return true;
-    case "unfollow":
-      handleUnfollow(msg, sendResponse);
-      return true;
-  }
-});
-
-// ── Check login (uses getUserId which has API + HTML + script tag fallbacks) ──
-async function handleCheckLogin(sendResponse) {
-  try {
-    const userId = await getUserId();
-    // Username purely cosmetic — not worth a second API call if getUserId
-    // already fell through to HTML. Return empty, popup handles it fine.
-    sendResponse({ loggedIn: true, userId, username: "" });
-  } catch {
-    sendResponse({ loggedIn: false });
-  }
-}
-
-// ── Rate-limited fetch with retry + exponential backoff ──
-async function rateLimitedFetch(url, options, retries = 5) {
-  for (let attempt = 0; attempt <= retries; attempt++) {
-    const res = await fetch(url, options);
-    const data = await res.json();
-
-    // Success
-    if (data.status !== "fail") return data;
-
-    const msg = (data.message || "").toLowerCase();
-    const isRateLimit =
-      res.status === 429 ||
-      msg.includes("please wait") ||
-      msg.includes("too many") ||
-      msg.includes("rate limit") ||
-      msg.includes("try again later");
-
-    if (!isRateLimit) {
-      // Non-rate-limit failure — throw immediately
-      throw new Error(data.message || "API returned fail");
-    }
-
-    if (attempt >= retries) {
-      throw new Error("Instagram is still rate limiting after " + (retries + 1) + " attempts. " + (data.message || "Please wait 10-15 minutes and try again."));
-    }
-
-    // Exponential backoff: 60s → 120s → 240s → 480s → 960s
-    const waitSeconds = 60 * Math.pow(2, attempt);
-    const jitter = Math.random() * 30;
-    const totalWait = (waitSeconds + jitter) * 1000;
-
-    // Notify popup about the delay
-    chrome.runtime.sendMessage({
-      type: "rateLimited",
-      waitSeconds: Math.round(totalWait / 1000),
-      attempt: attempt + 1,
-      maxAttempts: retries,
-    });
-
-    await new Promise(r => setTimeout(r, totalWait));
-  }
-}
-
-async function fetchList(userId, kind, onProgress) {
-  const items = [];
-  let nextMaxId = null;
-  for (let i = 0; i < 50; i++) {
-    let url = `https://i.instagram.com/api/v1/friendships/${userId}/${kind}/?count=200`;
-    if (nextMaxId) url += "&max_id=" + encodeURIComponent(nextMaxId);
-
-    const data = await rateLimitedFetch(url, {
-      headers: { "x-ig-app-id": APP_ID, "x-csrftoken": csrf() },
-    });
-
-    const users = data.users || [];
-    items.push(...users);
-    onProgress(items.length);
-    nextMaxId = data.next_max_id || null;
-    if (!nextMaxId) break;
-
-    // Conservative delay between pages: 3-8 seconds to avoid rate limits
-    await new Promise(r => setTimeout(r, 3000 + Math.random() * 5000));
-  }
-  return items;
-}
-
-async function handleFetchData(msg, sendResponse) {
-  const userId = msg.userId;
-  if (!userId) {
-    sendResponse({ error: "Not logged in" });
-    return;
-  }
-  try {
-    const followers = await fetchList(userId, "followers", (count) => {
-      chrome.runtime.sendMessage({ type: "progress", kind: "followers", count });
-    });
-    const following = await fetchList(userId, "following", (count) => {
-      chrome.runtime.sendMessage({ type: "progress", kind: "following", count });
-    });
-    sendResponse({
-      success: true,
-      data: {
-        followers,
-        following,
-        followersCount: followers.length,
-        followingCount: following.length,
-        fetchedAt: new Date().toISOString(),
-      },
-    });
-  } catch (e) {
-    sendResponse({ success: false, error: e instanceof Error ? e.message : String(e) });
-  }
-}
-
-async function handleUnfollow(msg, sendResponse) {
-  const entries = msg.entries;
-  if (!entries || entries.length === 0) {
-    sendResponse({ error: "No entries provided" });
-    return;
+  async function pause(ms) {
+    for (let left = ms; left > 0 && !job.stop; left -= 500) await wait(Math.min(500, left));
   }
 
-  const results = [];
-  const cycleMs = msg.cycleHours * 60 * 60 * 1000;
-  const avgInterval = cycleMs / entries.length;
-  const baseWait = Math.max(5000, Math.floor(avgInterval * 0.7));
-  const jitterRange = Math.max(1000, Math.floor(avgInterval * 0.6));
+  // ── Load followers and who you follow ──
 
-  // Capture the viewer's own user ID from the ds_user_id cookie once
-  const viewerId = (document.cookie.match(/ds_user_id=(\d+)/) || [])[1] || "";
-
-  for (let i = 0; i < entries.length; i++) {
-    const entry = entries[i];
-    const delay = baseWait + Math.floor(Math.random() * jitterRange);
-    if (i > 0) {
-      await new Promise(r => setTimeout(r, delay));
-    }
-    try {
-      const token = csrf();
-      const url = `https://i.instagram.com/api/v1/friendships/destroy/${entry.profileId}/`;
-      // Instagram requires the target user_id, csrf token, and viewer uid in the body
-      const body = new URLSearchParams({
-        user_id: String(entry.profileId),
-        _csrftoken: token,
-        _uid: viewerId,
-      }).toString();
-      const res = await fetch(url, {
-        method: "POST",
-        headers: {
-          "x-ig-app-id": APP_ID,
-          "x-csrftoken": token,
-          "content-type": "application/x-www-form-urlencoded",
-          "x-requested-with": "XMLHttpRequest",
-          "referer": "https://www.instagram.com/",
-          "origin": "https://www.instagram.com",
-        },
-        body,
-      });
-      const data = await res.json();
-      if (res.ok && data.status === "ok") {
-        results.push({ userId: entry.profileId, username: entry.username, success: true });
-        chrome.runtime.sendMessage({ type: "unfollow_progress", current: i + 1, total: entries.length, username: entry.username, success: true });
-      } else {
-        const errMsg = data.message || data.error_type || "HTTP " + res.status;
-        results.push({ userId: entry.profileId, username: entry.username, success: false, error: errMsg });
-        chrome.runtime.sendMessage({ type: "unfollow_progress", current: i + 1, total: entries.length, username: entry.username, success: false, error: errMsg });
-        if (res.status === 429 || res.status === 400 || errMsg.includes("rate") || errMsg.includes("spam")) {
-          await new Promise(r => setTimeout(r, 120000 + Math.random() * 60000));
-        }
+  async function load(me) {
+    const lists = { followers: [], following: [] };
+    for (const kind of ["followers", "following"]) {
+      let cursor = "";
+      while (!job.stop) {
+        const data = await ask(`${me}/${kind}/?count=50${cursor ? `&max_id=${encodeURIComponent(cursor)}` : ""}`);
+        lists[kind].push(...(data.users || []));
+        job.counts = { ...job.counts, [kind]: lists[kind].length };
+        update();
+        if (!data.next_max_id || data.next_max_id === cursor) break;
+        cursor = data.next_max_id;
+        await pause(1500 + Math.random() * 2000);
       }
-    } catch (e) {
-      results.push({ userId: entry.profileId, username: entry.username, success: false, error: String(e) });
-      chrome.runtime.sendMessage({ type: "unfollow_progress", current: i + 1, total: entries.length, username: entry.username, success: false, error: String(e) });
+    }
+    // Without all of "following" we can't say who isn't a friend, so leave it out.
+    if (job.stop) lists.following = [];
+    job.data = { ...lists, fetchedAt: new Date().toISOString() };
+  }
+
+  // ── Remove followers ──
+  // "friendships/destroy" is a different action (it unfollows people YOU follow). Never use it here.
+
+  async function find(me, name) {
+    const data = await ask(`${me}/followers/?count=50&search_surface=follow_list_page&query=${encodeURIComponent(name)}`);
+    return (data.users || []).find((u) => u.username.toLowerCase() === name) || null;
+  }
+
+  async function remove(me, names, { perDay = 200, waitMs = 60_000 }) {
+    const saved = (await chrome.storage.local.get("removed")).removed || {};
+    const today = new Date().toDateString();
+    const todo = names.filter((n) => !(n in saved));
+    job.total = todo.length;
+    if (names.length > todo.length) note(`${names.length - todo.length} were already done`);
+    for (const name of todo) {
+      if (job.stop) break;
+      if (Object.values(saved).filter((d) => d === today).length >= perDay) {
+        note("That's today's limit. Start again tomorrow to continue.", "warn");
+        break;
+      }
+      const person = await find(me, name);
+      if (!person) {
+        job.gone++;
+        job.current++;
+        note(`@${name} isn't following you`);
+        await pause(waitMs / 20);
+        continue;
+      }
+      const id = String(person.pk_id || person.pk);
+      await ask(`remove_follower/${id}/`, `user_id=${id}`);
+      await wait(waitMs / 40);
+      if (await find(me, name)) throw new Error(`Instagram said yes, but @${name} still follows you.`);
+      saved[name] = today;
+      await chrome.storage.local.set({ removed: saved });
+      job.removed++;
+      job.current++;
+      note(`@${name} removed`, "success");
+      if (job.current < todo.length) await pause(waitMs * (0.65 + Math.random() * 0.7));
     }
   }
 
-  sendResponse({ results, succeeded: results.filter(r => r.success).length, failed: results.filter(r => !r.success).length });
-}
+  async function run(kind, work) {
+    Object.assign(job, { kind, running: true, stop: false, current: 0, total: 0, removed: 0, gone: 0, counts: {}, log: [], error: "", data: null });
+    update();
+    try {
+      await work();
+    } catch (err) {
+      job.error = err instanceof Limited ? `${err.message} Wait at least 24 hours before trying again.` : err.message;
+    }
+    job.running = false;
+    update();
+  }
 
-} // end injection guard
+  chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
+    const me = cookie("ds_user_id");
+    if (msg.action === "status") reply({ loggedIn: Boolean(me), job: summary() });
+    else if (msg.action === "data") reply(job.data);
+    else if (msg.action === "stop") {
+      job.stop = true;
+      reply({ ok: true });
+    } else if (msg.action === "load" || msg.action === "remove") {
+      if (!me) return reply({ error: "Log in to Instagram first." });
+      if (job.running) return reply({ error: "Already busy. Stop it first." });
+      if (msg.action === "load") run("load", () => load(me));
+      else run("remove", () => remove(me, msg.names, msg.options || {}));
+      reply({ ok: true });
+    }
+  });
+}
